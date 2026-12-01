@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-/// Name of the built-in source: the current user's `~/.claude`, `~/.codex`, `~/.pi`.
+/// Name of the built-in source: the current user's `~/.claude`, `~/.codex`, `~/.pi`, `~/.gemini`.
 pub const USER_SOURCE: &str = "user";
 
 /// Extra location to index; its sessions carry `name` as their `source`.
@@ -15,11 +15,13 @@ pub struct Source {
     #[serde(default)]
     pub path: PathBuf,
     /// Glob patterns relative to `path`, matching dirs that hold that agent's `*.jsonl` logs
-    /// (searched recursively).
-    /// When none of the three is set, `path` is treated as a home dir (`.claude/projects`, …).
+    /// (`*.db` for agy), searched recursively.
+    /// When none is set, `path` is treated as a home dir (`.claude/projects`, …).
     pub claude: Option<String>,
     pub codex: Option<String>,
     pub pi: Option<String>,
+    /// Antigravity CLI.
+    pub agy: Option<String>,
     /// File name of a JSON file with `{"tags": ["key:value", …]}`, looked up in the ancestor dirs
     /// of each session file (nearest wins); its tags are applied to the session. Other keys are
     /// ignored.
@@ -41,6 +43,7 @@ impl Source {
             claude: Some(".claude/projects".into()),
             codex: Some(".codex/sessions".into()),
             pi: Some(".pi/agent/sessions".into()),
+            agy: Some(".gemini/antigravity-cli/conversations".into()),
             meta: None,
             enabled: true,
             ssh: None,
@@ -222,13 +225,11 @@ pub fn get() -> &'static Config {
             }
             ok
         });
-        for s in c
-            .sources
-            .iter_mut()
-            .filter(|s| s.claude.is_none() && s.codex.is_none() && s.pi.is_none())
-        {
+        for s in c.sources.iter_mut().filter(|s| {
+            s.claude.is_none() && s.codex.is_none() && s.pi.is_none() && s.agy.is_none()
+        }) {
             let home = Source::home(&s.name, s.path.clone());
-            (s.claude, s.codex, s.pi) = (home.claude, home.codex, home.pi);
+            (s.claude, s.codex, s.pi, s.agy) = (home.claude, home.codex, home.pi, home.agy);
         }
         c
     })

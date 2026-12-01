@@ -102,6 +102,13 @@ fn builtin() -> BTreeMap<String, Price> {
         ("gpt-5-mini", openai(0.25, 0.025, 2.0)),
         ("gpt-5-nano", openai(0.05, 0.005, 0.4)),
         ("gpt-5", openai(1.25, 0.125, 10.0)),
+        // Google (aistudio.google.com/docs/pricing, 2026-12). Same shape as OpenAI: implicit
+        // caching only, no cache-write premium. Carbon and Argon doubled on 2026-12-01; the table
+        // has no dates, so older sessions are priced at the new rate too.
+        ("gemini-4-carbon", openai(4.0, 0.20, 20.0)),
+        ("gemini-4-argon", openai(4.0, 0.20, 20.0)),
+        ("gemini-4-neon", openai(3.0, 0.15, 15.0)),
+        ("gemini-4-hydrogen", openai(1.5, 0.075, 7.5)),
     ];
     t.iter().map(|(k, v)| (k.to_string(), *v)).collect()
 }

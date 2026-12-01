@@ -1,6 +1,6 @@
 # agent-sessions
 
-Local web UI over coding-agent session logs (Claude Code, Codex, Pi). Sessions are archived into SQLite, so they outlive the agents' own log cleanup.
+Local web UI over coding-agent session logs (Claude Code, Codex, Pi, Antigravity CLI `agy`). Sessions are archived into SQLite, so they outlive the agents' own log cleanup.
 
 ![session view](docs/screenshot.png)
 
@@ -45,6 +45,7 @@ With no config it reads only the current user's logs (source `user`):
 | Claude Code | `~/.claude/projects/**/*.jsonl` (+ `subagents/agent-*.jsonl`) |
 | Codex | `~/.codex/sessions/**/*.jsonl` (titles from `~/.codex/session_index.jsonl`) |
 | Pi | `~/.pi/agent/sessions/**/*.jsonl` |
+| Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/conversations/*.db` (titles from `../conversation_summaries.db`) |
 
 Anything else is added as a [source](#sources).
 
@@ -66,7 +67,11 @@ and Codex (read from its logs); these show only that agent's usage, to the hour.
 
 **Compare** (`#/compare`) - sessions sharing a tag side by side, grouped by a tag family. See [tags](#tags).
 
-Cost: Pi logs carry their own cost; for Claude and Codex it is computed from token usage and the [price table](#prices).
+Cost: Pi logs carry their own cost; for Claude, Codex and agy it is computed from token usage and the [price table](#prices).
+
+agy keeps each conversation as a SQLite db of undocumented protobuf records. The parser reads prompts, replies, thinking,
+tool calls and results, background task notifications, token usage and the model; titles and subagent parent links come
+from `conversation_summaries.db`.
 Tokens and cost are attributed per API call, so a session that switched models is split between them.
 
 ## Storage and live updates
@@ -134,7 +139,7 @@ The list has one toggle per source (only `user` on by default, remembered per br
 |---|---|
 | `name` | required, unique, `user` is reserved; invalid entries are logged and skipped |
 | `path` | required, base dir; with `ssh` a dir on that host, default the remote home |
-| `claude` / `codex` / `pi` | glob relative to `path` matching dirs that hold that agent's `*.jsonl` logs (each walked recursively; `"."` = `path` itself). None of the three set = `path` is a home dir: `.claude/projects`, `.codex/sessions`, `.pi/agent/sessions` |
+| `claude` / `codex` / `pi` / `agy` | glob relative to `path` matching dirs that hold that agent's `*.jsonl` logs (`*.db` for agy; each walked recursively; `"."` = `path` itself). None set = `path` is a home dir: `.claude/projects`, `.codex/sessions`, `.pi/agent/sessions`, `.gemini/antigravity-cli/conversations` |
 | `meta` | name of a JSON file carrying `tags` for the sessions below it, see [tags](#tags) |
 | `enabled` | default `true`; `false` keeps the entry but skips indexing |
 | `ssh` | `user@host` or `~/.ssh/config` alias: sessions come from another machine, see [remote sources](#remote-sources) |
@@ -147,7 +152,7 @@ Nothing is auto-detected: on WSL the Windows-side CLIs' logs need an entry like 
 A source with `ssh` reads another machine (VM, server) without running anything there but sshd and `rsync`.
 Every `interval` seconds the server runs `rsync` over `ssh` and mirrors the agent dirs of that host into `remote/<name>/` in the data dir;
 the mirror is then indexed like a local source. Only `*.jsonl` files and the `meta` file are copied
-(rtk history is not). Session files deleted on the host are deleted from the mirror and show as archived, like local ones.
+(rtk history and agy dbs are not). Session files deleted on the host are deleted from the mirror and show as archived, like local ones.
 When the host is unreachable the mirror stays as it was, and one error line is logged until a sync succeeds again.
 
 Needs `rsync` on both machines and key-based ssh that works without a prompt (`BatchMode`): run `ssh me@devbox` once by hand

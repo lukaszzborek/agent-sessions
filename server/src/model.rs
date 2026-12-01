@@ -7,6 +7,8 @@ pub enum Agent {
     Claude,
     Codex,
     Pi,
+    /// Antigravity CLI.
+    Agy,
 }
 
 impl Agent {
@@ -15,6 +17,7 @@ impl Agent {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::Pi => "pi",
+            Agent::Agy => "agy",
         }
     }
     pub fn parse(s: &str) -> Option<Agent> {
@@ -22,6 +25,7 @@ impl Agent {
             "claude" => Some(Agent::Claude),
             "codex" => Some(Agent::Codex),
             "pi" => Some(Agent::Pi),
+            "agy" => Some(Agent::Agy),
             _ => None,
         }
     }
@@ -144,6 +148,10 @@ pub struct SessionSummary {
     #[serde(serialize_with = "path_lossy")]
     pub path: PathBuf,
     pub cwd: String,
+    /// Repo name of `cwd`, with worktrees and subdirs folded into their main checkout. Set by the
+    /// indexer.
+    #[serde(default)]
+    pub project: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started: Option<String>,
@@ -262,7 +270,13 @@ pub fn truncate_events(events: &mut [Event]) {
 pub fn is_shell_tool(name: &str) -> bool {
     matches!(
         name,
-        "Bash" | "bash" | "shell" | "exec_command" | "shell_command" | "local_shell"
+        "Bash"
+            | "bash"
+            | "shell"
+            | "exec_command"
+            | "shell_command"
+            | "local_shell"
+            | "run_command"
     )
 }
 
@@ -450,7 +464,7 @@ pub fn annotate_shell(events: &mut [Event]) {
                 .filter_map(|x| x.as_str())
                 .collect::<Vec<_>>()
                 .join(" "),
-            _ => match v["cmd"].as_str() {
+            _ => match v["cmd"].as_str().or(v["CommandLine"].as_str()) {
                 Some(s) => s.to_string(),
                 None => continue,
             },
@@ -627,6 +641,41 @@ pub fn json_text(v: &serde_json::Value) -> String {
     }
 }
 
+/// Convert a `file://` URI to a local filesystem path, decoding `%XX` escapes and stripping the
+/// leading slash before a Windows drive letter (`/C:/...` -> `C:/...`). Non-URIs pass through.
+pub fn file_uri_to_path(s: &str) -> String {
+    let Some(rest) = s.strip_prefix("file://") else {
+        return s.to_string();
+    };
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let raw = rest.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex(raw[i + 1]), hex(raw[i + 2])) {
+                bytes.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&bytes);
+    let b = decoded.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        decoded[1..].to_string()
+    } else {
+        decoded.into_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::shell_progs;
@@ -675,5 +724,20 @@ mod tests {
             strip_heredocs("cat <<EOF\nbody\nEOF\ngit status"),
             "cat <<EOF\ngit status\n"
         );
+    }
+
+    #[test]
+    fn file_uri_decoding() {
+        use super::file_uri_to_path;
+        assert_eq!(
+            file_uri_to_path("file:///home/u/My%20Repo"),
+            "/home/u/My Repo"
+        );
+        assert_eq!(file_uri_to_path("file:///home/u/caf%C3%A9"), "/home/u/café");
+        assert_eq!(
+            file_uri_to_path("file:///C:/Users/me/repo"),
+            "C:/Users/me/repo"
+        );
+        assert_eq!(file_uri_to_path("/plain/path"), "/plain/path");
     }
 }

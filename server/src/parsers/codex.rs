@@ -376,6 +376,7 @@ pub fn parse(path: &Path, data: &[u8], titles: &HashMap<String, String>) -> anyh
         id: sid,
         path: path.to_path_buf(),
         cwd,
+        project: String::new(),
         title: t,
         started,
         ended: None,

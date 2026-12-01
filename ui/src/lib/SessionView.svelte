@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Agent, Detail, Event, Kind, Session, Telemetry } from './types'
-  import { fmtDate, fmtDur, fmtNum, fmtCost, fmtMs, fmtSecs, project, totalTokens } from './fmt'
+  import { fmtDate, fmtDur, fmtNum, fmtCost, fmtMs, fmtSecs, totalTokens } from './fmt'
   import EventCard from './EventCard.svelte'
   import Flow from './Flow.svelte'
   import SessionStats from './SessionStats.svelte'
@@ -163,7 +163,7 @@
     <div class="row">
       <span class="agent {s.agent}">{s.agent}</span>
       {#if isLive}<span class="livedot" title="active in last 2 min"></span>{/if}
-      <span class="muted">{project(s.cwd)}</span>
+      <span class="muted" title={s.cwd}>{s.project}</span>
       {#if s.source !== 'user'}<span class="src" title={s.path}>{s.source}</span>{/if}
       {#if s.git_branch}<span class="dim mono">⎇ {s.git_branch}</span>{/if}
       {#if s.version}<span class="dim mono">v{s.version}</span>{/if}

@@ -52,16 +52,18 @@
     const ms = new Date(e.ts).getTime() - new Date(call.ts).getTime()
     return ms < 1000 ? `${Math.max(0, ms)}ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)}s` : fmtDur(call.ts, e.ts)
   })
-  // shell tool call: show command as code, description in header (claude Bash, codex exec/shell, pi bash)
-  const shellName = (n?: string) => !!n && /^(bash|shell|exec_command|shell_command|local_shell)$/i.test(n)
+  // shell tool call: show command as code, description in header (claude Bash, codex exec/shell, pi bash, agy run_command)
+  const shellName = (n?: string) => !!n && /^(bash|shell|exec_command|shell_command|local_shell|run_command)$/i.test(n)
   const shell = $derived.by(() => {
     if (e.kind !== 'tool_call' || !shellName(e.tool_name) || json == null || typeof json !== 'object') return undefined
     const j = json as Record<string, unknown>
-    const cmd = j.command ?? j.cmd
+    const cmd = j.command ?? j.cmd ?? j.CommandLine
     const command = Array.isArray(cmd) ? cmd.join(' ') : typeof cmd === 'string' ? cmd : undefined
     if (!command) return undefined
-    const rest = Object.fromEntries(Object.entries(j).filter(([k]) => k !== 'command' && k !== 'cmd' && k !== 'description'))
-    return { command, description: typeof j.description === 'string' ? j.description : undefined, rest }
+    const desc = j.description ?? j.toolSummary
+    const shown = ['command', 'cmd', 'CommandLine', 'description', 'toolSummary']
+    const rest = Object.fromEntries(Object.entries(j).filter(([k]) => !shown.includes(k)))
+    return { command, description: typeof desc === 'string' ? desc : undefined, rest }
   })
   // claude already appends stderr to the result text; only show separately when it isn't there
   const stderr = $derived.by(() => { const s = (e.meta?.stderr as string | undefined)?.trim(); return s && !text.includes(s) ? s : undefined })

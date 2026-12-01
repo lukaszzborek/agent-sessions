@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Session } from './types'
-  import { fmtNum, fmtCost, project } from './fmt'
+  import { fmtNum, fmtCost } from './fmt'
   import { range, hourKey } from './range.svelte'
   import RangePicker from './RangePicker.svelte'
   import ModelMatrix from './ModelMatrix.svelte'
@@ -46,7 +46,7 @@
     model: (r) => r.model,
     agent: (r) => r.s.agent,
     subagent: (r) => r.s.agent_type ?? (r.s.parent_id ? '?' : '(main)'),
-    project: (r) => project(r.s.cwd),
+    project: (r) => r.s.project,
   }
   const fmtVal = (v: number) => (metric === 'cost' ? fmtCost(v) : fmtNum(Math.round(v)))
 

@@ -13,7 +13,6 @@ export function fmtDur(a?: string, b?: string) {
   if (s < 3600) return Math.round(s / 60) + 'm'
   return (s / 3600).toFixed(1) + 'h'
 }
-export const project = (cwd: string) => cwd.split(/[/\\]/).filter(Boolean).slice(-1)[0] ?? cwd
 export const totalTokens = (u: { input: number; output: number; cache_read: number; cache_write: number }) =>
   u.input + u.output + u.cache_read + u.cache_write
 // shorten hook command for display: drop dir prefix of first token, collapse quotes
