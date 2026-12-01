@@ -180,7 +180,7 @@ async fn main() -> anyhow::Result<()> {
         index.sessions.iter().filter(|s| s.archived).count(),
         t0.elapsed().as_secs_f32()
     );
-    let titles = parsers::codex::load_titles(&roots.codex_homes());
+    let titles = parsers::codex::load_titles(&roots.homes(Agent::Codex));
     let (changed, _) = tokio::sync::broadcast::channel(16);
     let state = Arc::new(AppState {
         roots,
@@ -423,7 +423,6 @@ async fn parse_session(
                 path,
                 &data,
                 &st.titles,
-                &HashMap::new(),
                 &skip,
             )?);
             *st.parsed.lock().unwrap_or_else(PoisonError::into_inner) = Some(ParsedCache {

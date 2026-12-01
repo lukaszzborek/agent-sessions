@@ -8,13 +8,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use turso::Connection;
 use walkdir::WalkDir;
 
 /// Bump when SessionSummary gains fields so stale DB rows get reparsed from stored raw.
 const VERSION: u32 = 16;
+
+// cwd -> `project_of`, kept across builds because it reads `.git` files and the watcher rebuilds
+// often. A repo created after its first session shows under the cwd's last segment until restart.
+static PROJECTS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
 // Summed across builds so the watcher's per-change rebuilds are reported periodically, not one line each.
 static FILES_READ: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -86,18 +90,13 @@ impl Roots {
             db_file: data.join("sessions.db"),
         })
     }
-    pub fn codex_homes(&self) -> Vec<PathBuf> {
-        self.all()
-            .into_iter()
-            .filter(|(a, _)| *a == Agent::Codex)
-            .filter_map(|(_, p)| p.parent().map(Path::to_path_buf))
-            .collect()
-    }
-    pub fn agy_homes(&self) -> Vec<PathBuf> {
+    /// Parent dirs of `agent`'s session dirs, each once: where codex keeps `session_index.jsonl`
+    /// and agy `conversation_summaries.db`.
+    pub fn homes(&self, agent: Agent) -> Vec<PathBuf> {
         let mut seen = HashSet::new();
         self.all()
             .into_iter()
-            .filter(|(a, _)| *a == Agent::Agy)
+            .filter(|(a, _)| *a == agent)
             .filter_map(|(_, p)| p.parent().map(Path::to_path_buf))
             .filter(|p| seen.insert(p.clone()))
             .collect()
@@ -167,9 +166,8 @@ impl Roots {
     }
 }
 
-/// Repo name for a session cwd: a linked worktree (`LukaBot-slot1`,
-/// `LukaBot/.claude/worktrees/agent-x`) or a subdir (`LukaBot/src/web`) maps to its main checkout
-/// (`LukaBot`). Falls back to the last path segment when no repo is found on this machine (deleted
+/// Repo name for a session cwd: a linked worktree (`app-slot1`, `app/.claude/worktrees/agent-x`)
+/// or a subdir (`app/src/web`) maps to its main checkout (`app`). Falls back to the last path segment when no repo is found on this machine (deleted
 /// worktree outside the repo, remote/Windows source).
 fn project_of(cwd: &str) -> String {
     let norm = cwd.replace('\\', "/");
@@ -187,12 +185,14 @@ fn project_of(cwd: &str) -> String {
             let link = std::fs::read_to_string(&git).ok()?;
             let gitdir = link.strip_prefix("gitdir:")?.trim().replace('\\', "/");
             let resolved = resolve_clean(dir, Path::new(&gitdir));
-            let resolved_str = resolved.to_string_lossy();
             // Submodules also use a `.git` file; only `<main>/.git/worktrees/<name>` is a worktree.
-            Some(match resolved_str.rsplit_once("/.git/worktrees/") {
-                Some((main, _)) => PathBuf::from(main),
-                None => dir.to_path_buf(),
-            })
+            // Matched by component, as the joined path has `\` separators on Windows.
+            let parts: Vec<_> = resolved.iter().collect();
+            let main = parts
+                .windows(2)
+                .rposition(|w| w[0] == ".git" && w[1] == "worktrees")
+                .map(|i| parts[..i].iter().collect::<PathBuf>());
+            Some(main.unwrap_or_else(|| dir.to_path_buf()))
         })
     } else {
         None
@@ -280,6 +280,9 @@ fn session_files(agent: Agent, root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `(mtime, size)` of a session file, compared only for equality to spot changes. For an agy `.db`
+/// the second value is not a size but a fingerprint of the db and its `-wal`, and the mtime is
+/// the later of the two.
 pub fn stat(p: &Path) -> (u64, u64) {
     let one = |p: &Path| {
         let m = std::fs::metadata(p).ok();
@@ -326,7 +329,7 @@ fn read_file(agent: Agent, path: &Path) -> anyhow::Result<Vec<u8>> {
     }
 }
 
-/// path -> (mtime, size) of every session file on disk; cheap change detection for the watcher
+/// path -> [`stat`] of every session file on disk; cheap change detection for the watcher
 pub fn snapshot(roots: &Roots) -> HashMap<PathBuf, (u64, u64)> {
     let files: Vec<PathBuf> = roots
         .all()
@@ -338,7 +341,7 @@ pub fn snapshot(roots: &Roots) -> HashMap<PathBuf, (u64, u64)> {
     let metas: Vec<PathBuf> = files.iter().filter_map(|p| roots.meta_of(p)).collect();
     // agy generates titles and parent links asynchronously in `conversation_summaries.db`.
     let agy_dbs: Vec<PathBuf> = roots
-        .agy_homes()
+        .homes(Agent::Agy)
         .into_iter()
         .map(|h| h.join("conversation_summaries.db"))
         .filter(|p| p.exists())
@@ -360,14 +363,13 @@ pub fn parse_bytes(
     path: &Path,
     data: &[u8],
     titles: &HashMap<String, String>,
-    agy_summaries: &HashMap<String, parsers::agy::SummaryMeta>,
     skip: &HashSet<String>,
 ) -> anyhow::Result<Parsed> {
     match agent {
         Agent::Claude => parsers::claude::parse(path, data, skip),
         Agent::Codex => parsers::codex::parse(path, data, titles),
         Agent::Pi => parsers::pi::parse(path, data),
-        Agent::Agy => parsers::agy::parse(path, data, agy_summaries),
+        Agent::Agy => parsers::agy::parse(path, data),
     }
 }
 
@@ -534,8 +536,13 @@ pub fn build(
     // Price change must recompute stored costs, same as a parser change.
     let version = VERSION ^ crate::pricing::fingerprint();
     let prev = &*rows;
-    let titles = parsers::codex::load_titles(&roots.codex_homes());
-    let agy_summaries = parsers::agy::load_summaries(&roots.agy_homes());
+    let titles = parsers::codex::load_titles(&roots.homes(Agent::Codex));
+    let agy_summaries = parsers::agy::load_summaries(&roots.homes(Agent::Agy));
+    // agy writes titles and parent links to `conversation_summaries.db` after the conversation db
+    // itself stops changing, so they are applied here to every agy row, not only reparsed ones.
+    let apply_agy = |s: &mut SessionSummary| {
+        s.agent == Agent::Agy && agy_summaries.get(&s.id).is_some_and(|m| m.apply(s))
+    };
     // Dropping an idle file from the live set makes this build read and store it whole.
     LIVE.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -574,10 +581,7 @@ pub fn build(
                 }
                 // Stale summary: reparse from the stored copy.
                 let fresh = db::raw(&lock(conn), &path)
-                    .and_then(|raw| {
-                        parse_bytes(agent, &path, &raw, &titles, &agy_summaries, &HashSet::new())
-                            .ok()
-                    })
+                    .and_then(|raw| parse_bytes(agent, &path, &raw, &titles, &HashSet::new()).ok())
                     .map(|p| p.summary);
                 // Unparseable: keep the stale summary (and its old version) for the next build.
                 let Some(mut summary) = fresh else {
@@ -585,18 +589,13 @@ pub fn build(
                 };
                 summary.tags = std::mem::take(&mut s.tags);
                 summary.source = std::mem::take(&mut s.source);
-                // Preserve agy metadata that came from conversation_summaries.db if that row is
-                // no longer present on disk when an archived session is resummarized.
-                if agent == Agent::Agy && !agy_summaries.contains_key(&summary.id) {
-                    if !s.title.is_empty() && s.title != "(untitled)" {
-                        summary.title = std::mem::take(&mut s.title);
-                    }
-                    if summary.parent_id.is_none() {
-                        summary.parent_id = s.parent_id.take();
-                    }
-                    if summary.agent_type.is_none() {
-                        summary.agent_type = s.agent_type.take();
-                    }
+                // agy's title and parent link are not in the stored blob, and
+                // `conversation_summaries.db` may have dropped this conversation since; fields it
+                // still has are applied again below.
+                if agent == Agent::Agy {
+                    summary.title = std::mem::take(&mut s.title);
+                    summary.parent_id = s.parent_id.take();
+                    summary.agent_type = s.agent_type.take();
                 }
                 summary.archived = true;
                 return Some((
@@ -635,14 +634,7 @@ pub fn build(
                     return Some((path, Outcome::Keep(s)));
                 }
             };
-            match parse_bytes(
-                agent,
-                &path,
-                &data,
-                &titles,
-                &agy_summaries,
-                &HashSet::new(),
-            ) {
+            match parse_bytes(agent, &path, &data, &titles, &HashSet::new()) {
                 Ok(p) => Some((
                     path,
                     Outcome::Store(
@@ -701,24 +693,7 @@ pub fn build(
                     s.source = src.to_string();
                     dirty = true;
                 }
-                // Pick up async titles / parent links written to conversation_summaries.db after
-                // the conversation db itself stopped changing.
-                if s.agent == Agent::Agy {
-                    if let Some(meta) = agy_summaries.get(&s.id) {
-                        if let Some(t) = meta.title.as_ref().filter(|t| **t != s.title) {
-                            s.title = t.clone();
-                            dirty = true;
-                        }
-                        if meta.parent_id.is_some() && s.parent_id != meta.parent_id {
-                            s.parent_id = meta.parent_id.clone();
-                            dirty = true;
-                        }
-                        if meta.agent_type.is_some() && s.agent_type != meta.agent_type {
-                            s.agent_type = meta.agent_type.clone();
-                            dirty = true;
-                        }
-                    }
-                }
+                dirty |= apply_agy(&mut s);
                 if dirty {
                     // Keeps the row's own version: an unreadable file falls back to a stale row.
                     if let Some(r) = rows.get_mut(&path) {
@@ -735,6 +710,7 @@ pub fn build(
                     .or_else(|| rows.get(&path).map(|r| r.summary.tags.clone()))
                     .unwrap_or_default();
                 row.summary.source = source.unwrap_or(USER_SOURCE).to_string();
+                apply_agy(&mut row.summary);
                 let saved = db::upsert(tx, &path, &row, &blob);
                 FILES_READ
                     .lock()
@@ -760,6 +736,7 @@ pub fn build(
                 if let Some(src) = source {
                     row.summary.source = src.to_string();
                 }
+                apply_agy(&mut row.summary);
                 db::update_summary(tx, &path, version, &row.summary);
                 sessions.push(row.summary.clone());
                 rows.insert(path, row);
@@ -769,7 +746,7 @@ pub fn build(
     db::commit(tx);
     let manual = db::load_tags(tx);
     drop(guard);
-    let mut projects: HashMap<String, String> = HashMap::new();
+    let mut projects = PROJECTS.lock().unwrap_or_else(PoisonError::into_inner);
     for s in sessions.iter_mut() {
         s.project = projects
             .entry(s.cwd.clone())
@@ -783,6 +760,7 @@ pub fn build(
             }
         }
     }
+    drop(projects);
 
     // Drop empty sessions (no user and no assistant messages).
     sessions.retain(|s| s.user_msgs + s.assistant_msgs > 0 || s.parent_id.is_some());
@@ -816,8 +794,7 @@ pub fn build(
                     let p = match live {
                         Some(p) => p,
                         None => read_source(s.agent, &s.path, conn).and_then(|data| {
-                            parse_bytes(s.agent, &s.path, &data, &titles, &agy_summaries, &skip)
-                                .ok()
+                            parse_bytes(s.agent, &s.path, &data, &titles, &skip).ok()
                         })?,
                     }
                     .summary;
@@ -853,7 +830,8 @@ pub fn build(
             })
         })
         .collect();
-    links.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    // Undated children last, so they cannot take the first spawn event of a dated sibling.
+    links.sort_by(|a, b| (a.1.is_none(), &a.1, &a.2).cmp(&(b.1.is_none(), &b.1, &b.2)));
     for (pi, _, cid) in links {
         if !sessions[pi].children.contains(&cid) {
             sessions[pi].children.push(cid);
@@ -901,14 +879,8 @@ mod tests {
         assert_eq!(p("Repo/.claude/worktrees/agent-a1"), "Repo");
         assert_eq!(project_of("/nowhere/elsewhere"), "elsewhere");
         // Windows paths (WSL / Windows-side CLIs) and UNC paths.
-        assert_eq!(
-            project_of(r"C:\Users\luki2\RiderProjects\LukaBot"),
-            "LukaBot"
-        );
-        assert_eq!(
-            project_of(r"C:\Users\luki2\RiderProjects\LukaBot\"),
-            "LukaBot"
-        );
+        assert_eq!(project_of(r"C:\Users\me\src\app"), "app");
+        assert_eq!(project_of(r"C:\Users\me\src\app\"), "app");
         assert_eq!(
             project_of(r"\\wsl.localhost\ubuntu-24.04\home\u\dazzling-mclaren-8fd947"),
             "dazzling-mclaren-8fd947"
@@ -916,6 +888,43 @@ mod tests {
         assert_eq!(project_of(""), "");
         assert_eq!(project_of("/"), "/");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn db_stat_changes_with_wal_edits_of_the_same_size() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("agent-sessions-stat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("c.db");
+        let wal = dir.join("c.db-wal");
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(&wal, b"frame-a").unwrap();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_796_124_435);
+        let touch = |p: &Path, t: SystemTime| {
+            File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap()
+        };
+        touch(&db, t0);
+        touch(&wal, t0);
+        let a = stat(&db);
+        // A checkpoint reuses WAL frames: same size, mtime moves by less than a second.
+        std::fs::write(&wal, b"frame-b").unwrap();
+        touch(&wal, t0 + Duration::from_millis(300));
+        let b = stat(&db);
+        let txt = dir.join("s.jsonl");
+        std::fs::write(&txt, b"12345").unwrap();
+        let plain = stat(&txt);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!((a.0, b.0), (1_796_124_435, 1_796_124_435));
+        assert_ne!(a.1, b.1);
+        // Stored in a signed SQLite INTEGER.
+        assert!(i64::try_from(a.1).is_ok() && i64::try_from(b.1).is_ok());
+        assert_eq!(plain.1, 5);
     }
 
     fn fixture(ts: &str, requests: &[&str]) -> String {
@@ -933,18 +942,10 @@ mod tests {
     fn forked_session_does_not_double_count_shared_requests() {
         let none = HashSet::new();
         let titles = HashMap::new();
-        let agy = HashMap::new();
         let parse = |p: &str, data: &str, skip: &HashSet<String>| {
-            parse_bytes(
-                Agent::Claude,
-                Path::new(p),
-                data.as_bytes(),
-                &titles,
-                &agy,
-                skip,
-            )
-            .unwrap()
-            .summary
+            parse_bytes(Agent::Claude, Path::new(p), data.as_bytes(), &titles, skip)
+                .unwrap()
+                .summary
         };
         let orig = parse(
             "/p/a.jsonl",
@@ -993,14 +994,12 @@ mod tests {
     fn tied_started_is_owned_by_the_same_file_regardless_of_order() {
         let none = HashSet::new();
         let titles = HashMap::new();
-        let agy = HashMap::new();
         let parse = |p: &str| {
             parse_bytes(
                 Agent::Claude,
                 Path::new(p),
                 fixture("2026-09-01T10:00:00.000Z", &["r1"]).as_bytes(),
                 &titles,
-                &agy,
                 &none,
             )
             .unwrap()

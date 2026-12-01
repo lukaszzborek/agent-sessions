@@ -9,6 +9,7 @@ use turso::{params, Builder, Connection, IntoParams};
 pub struct Row {
     pub agent: Agent,
     pub mtime: u64,
+    /// Second value of [`crate::index::stat`]: a fingerprint, not a size, for agy dbs.
     pub size: u64,
     pub version: u32,
     pub summary: SessionSummary,

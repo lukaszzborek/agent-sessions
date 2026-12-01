@@ -1,5 +1,19 @@
 //! Antigravity CLI (`agy`): one SQLite file per conversation, its rows protobuf blobs with no
-//! published schema. Field numbers were read off agy 1.5 conversations.
+//! published schema. Field numbers were read off agy 1.5 conversations; this is the only record
+//! of them:
+//!
+//! | message | fields |
+//! |---|---|
+//! | `trajectory_metadata_blob.data` | 1 workspace {1 `file://` uri, 4 git branch}, 2 created, 7 cwd uri |
+//! | `steps.step_payload` | 5 step meta, 19 user input {2 text}, 20 model reply, 114 message, 140 tool result {2 {1 output}} |
+//! | step meta | 1 created, 4 tool call, 8 completed, 9 usage, 11 model id |
+//! | usage | 2 input, 3 output (with thinking), 5 cache read, 9 thinking |
+//! | model reply | 1 text, 3 thinking, 7 tool call (repeated) |
+//! | tool call | 1 id, 2 name, 3 JSON args |
+//! | message | 1 text, 2 {1 heading}, 3 subtype, 4 {4 detail} |
+//! | `steps.error_details` | 2 message, 3 fallback message |
+//! | `gen_metadata.data` | 1 {3 model id, 19 model name} |
+//! | timestamp | 1 seconds, 2 nanos |
 use crate::model::*;
 use rusqlite::{OpenFlags, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,9 +27,9 @@ const STEP_TOOL: u64 = 132;
 
 const STEP_STATUS_ERROR: u64 = 7;
 
-// Fields of the bytes `extract` writes and `parse` reads.
+// Fields of the bytes `extract` writes and `parse` reads. Field 2 held the title in blobs stored
+// by earlier builds, so it stays unused.
 const RAW_META: u32 = 1;
-const RAW_TITLE: u32 = 2;
 const RAW_STEP: u32 = 3;
 const RAW_MODEL: u32 = 4;
 
@@ -25,6 +39,25 @@ pub struct SummaryMeta {
     pub title: Option<String>,
     pub parent_id: Option<String>,
     pub agent_type: Option<String>,
+}
+
+impl SummaryMeta {
+    /// Sets the fields this row knows on `s`; returns whether any of them changed.
+    pub fn apply(&self, s: &mut SessionSummary) -> bool {
+        let changed = self.title.as_ref().is_some_and(|t| *t != s.title)
+            || (self.parent_id.is_some() && self.parent_id != s.parent_id)
+            || (self.agent_type.is_some() && self.agent_type != s.agent_type);
+        if let Some(t) = &self.title {
+            s.title.clone_from(t);
+        }
+        if self.parent_id.is_some() {
+            s.parent_id.clone_from(&self.parent_id);
+        }
+        if self.agent_type.is_some() {
+            s.agent_type.clone_from(&self.agent_type);
+        }
+        changed
+    }
 }
 
 /// Loads conversation titles and parent links from each agy home's `conversation_summaries.db`.
@@ -37,81 +70,49 @@ pub fn load_summaries(agy_homes: &[PathBuf]) -> HashMap<String, SummaryMeta> {
             continue;
         };
         let _ = conn.busy_timeout(Duration::from_secs(2));
-        let full = conn.prepare(
-            "select conversation_id, title, parent_conversation_id, agent_name from conversation_summaries",
-        );
-        if let Ok(mut stmt) = full {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(r)) = rows.next() {
-                    let Ok(id) = r.get::<_, String>(0) else {
-                        continue;
-                    };
-                    let entry = out.entry(id).or_default();
-                    if let Some(t) = r
-                        .get::<_, Option<String>>(1)
-                        .ok()
-                        .flatten()
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        entry.title = Some(t);
-                    }
-                    if let Some(p) = r
-                        .get::<_, Option<String>>(2)
-                        .ok()
-                        .flatten()
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        entry.parent_id = Some(p);
-                    }
-                    if let Some(a) = r
-                        .get::<_, Option<String>>(3)
-                        .ok()
-                        .flatten()
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        entry.agent_type = Some(a);
-                    }
-                }
+        // Older agy versions have no parent and agent columns.
+        let summaries = [
+            "select conversation_id, title, parent_conversation_id, agent_name \
+             from conversation_summaries",
+            "select conversation_id, title, null, null from conversation_summaries",
+        ]
+        .into_iter()
+        .find_map(|q| conn.prepare(q).ok());
+        if let Some(mut stmt) = summaries {
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    nonblank(r, 0),
+                    nonblank(r, 1),
+                    nonblank(r, 2),
+                    nonblank(r, 3),
+                ))
+            });
+            for (id, title, parent, agent) in rows.into_iter().flatten().flatten() {
+                let Some(id) = id else { continue };
+                let e = out.entry(id).or_default();
+                e.title = title.or(e.title.take());
+                e.parent_id = parent.or(e.parent_id.take());
+                e.agent_type = agent.or(e.agent_type.take());
             }
-        } else if let Ok(mut stmt) =
-            conn.prepare("select conversation_id, title from conversation_summaries")
-        {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(r)) = rows.next() {
-                    let Ok(id) = r.get::<_, String>(0) else {
-                        continue;
-                    };
-                    if let Some(title) = r
-                        .get::<_, Option<String>>(1)
-                        .ok()
-                        .flatten()
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        out.entry(id).or_default().title = Some(title);
-                    }
+        }
+        let parents = conn.prepare("select conversation_id, parent_id from conversation_parents");
+        if let Ok(mut stmt) = parents {
+            let rows = stmt.query_map([], |r| Ok((nonblank(r, 0), nonblank(r, 1))));
+            for (id, parent) in rows.into_iter().flatten().flatten() {
+                if let (Some(id), Some(parent)) = (id, parent) {
+                    out.entry(id).or_default().parent_id.get_or_insert(parent);
                 }
             }
         }
-        if let Ok(mut stmt) =
-            conn.prepare("select conversation_id, parent_id from conversation_parents")
-        {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(r)) = rows.next() {
-                    let (Ok(id), Ok(parent)) = (r.get::<_, String>(0), r.get::<_, String>(1))
-                    else {
-                        continue;
-                    };
-                    if !parent.trim().is_empty() {
-                        let entry = out.entry(id).or_default();
-                        if entry.parent_id.is_none() {
-                            entry.parent_id = Some(parent);
-                        }
-                    }
-                }
-            }
-        };
     }
     out
+}
+
+fn nonblank(r: &rusqlite::Row<'_>, i: usize) -> Option<String> {
+    r.get::<_, Option<String>>(i)
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// Copies what `parse` needs out of the conversation db at `path` (a `.db` whose recent writes
@@ -133,9 +134,6 @@ pub fn extract(path: &Path) -> anyhow::Result<Vec<u8>> {
         })
         .optional()?;
     put_bytes(&mut out, RAW_META, &meta.unwrap_or_default());
-    if let Some(t) = title(path) {
-        put_bytes(&mut out, RAW_TITLE, t.as_bytes());
-    }
     let mut needed_models: HashSet<u64> = HashSet::new();
     let mut stmt = tx.prepare(
         "select idx, step_type, status, step_payload, error_details from steps order by idx",
@@ -186,37 +184,18 @@ pub fn extract(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Title agy generated for the conversation, kept in `conversation_summaries.db` beside the
-/// `conversations` dir. Stored inside the extracted blob so archived sessions keep their title.
-fn title(path: &Path) -> Option<String> {
-    let id = path.file_stem()?.to_str()?;
-    let db = path.parent()?.parent()?.join("conversation_summaries.db");
-    let conn = rusqlite::Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    conn.busy_timeout(Duration::from_secs(2)).ok()?;
-    conn.query_row(
-        "select title from conversation_summaries where conversation_id = ?1",
-        [id],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
-    .filter(|t| !t.trim().is_empty())
-}
-
-/// Parses the blob `extract` made.
+/// Parses the blob `extract` made. The title is the first prompt line; the indexer overlays agy's
+/// own title, parent link and agent type from `conversation_summaries.db` with
+/// [`SummaryMeta::apply`].
 ///
 /// # Errors
 /// Never fails today; the signature matches the other parsers.
-pub fn parse(
-    path: &Path,
-    data: &[u8],
-    summaries: &HashMap<String, SummaryMeta>,
-) -> anyhow::Result<Parsed> {
+pub fn parse(path: &Path, data: &[u8]) -> anyhow::Result<Parsed> {
     let sid = path
         .file_stem()
         .and_then(|x| x.to_str())
         .unwrap_or("")
         .to_string();
-    let sum_meta = summaries.get(&sid);
     let meta = field(data, RAW_META).unwrap_or_default();
     let workspace = field(meta, 1).unwrap_or_default();
     let cwd_raw = text(workspace, 1)
@@ -227,9 +206,7 @@ pub fn parse(
     let models: HashMap<u64, String> = fields(data, RAW_MODEL)
         .filter_map(|m| Some((int(m, 1)?, text(m, 2)?)))
         .collect();
-    let mut title = sum_meta
-        .and_then(|s| s.title.clone())
-        .or_else(|| text(data, RAW_TITLE));
+    let mut title: Option<String> = None;
     let mut events: Vec<Event> = Vec::new();
     let mut last_model: Option<String> = None;
     let mut next_id = 0u32;
@@ -425,7 +402,7 @@ pub fn parse(
         tools: vec![],
         usage: Usage::default(),
         cost: None,
-        parent_id: sum_meta.and_then(|s| s.parent_id.clone()),
+        parent_id: None,
         children: vec![],
         git_branch: text(workspace, 4),
         version: None,
@@ -435,7 +412,7 @@ pub fn parse(
         skills: vec![],
         cmds: vec![],
         subagents: vec![],
-        agent_type: sum_meta.and_then(|s| s.agent_type.clone()),
+        agent_type: None,
         tags: vec![],
         source: String::new(),
         max_context: 0,
@@ -471,9 +448,17 @@ fn failed_command(out: &str) -> bool {
 }
 
 /// `google.protobuf.Timestamp` -> `yyyy-mm-ddThh:mm:ss.mmmZ`.
+/// `None` past year 9999 or for nanos over a second: the string must stay fixed-width, as
+/// timestamps are compared as text and cut to the hour by position.
 fn timestamp(t: &[u8]) -> Option<String> {
-    let secs = i64::try_from(int(t, 1)?).ok()?;
-    let millis = int(t, 2).unwrap_or(0) / 1_000_000;
+    let secs = i64::try_from(int(t, 1)?)
+        .ok()
+        .filter(|s| *s <= 253_402_300_799)?;
+    let nanos = int(t, 2).unwrap_or(0);
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    let millis = nanos / 1_000_000;
     // Civil from days (Howard Hinnant).
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     let z = days + 719468;
@@ -546,15 +531,18 @@ fn fields(msg: &[u8], f: u32) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+// A singular field written twice keeps its last value, as in protobuf itself.
 fn field(msg: &[u8], f: u32) -> Option<&[u8]> {
-    fields(msg, f).next()
+    fields(msg, f).last()
 }
 
 fn int(msg: &[u8], f: u32) -> Option<u64> {
-    decode(msg).find_map(|(n, v)| match v {
-        Value::Int(x) if n == f => Some(x),
-        _ => None,
-    })
+    decode(msg)
+        .filter_map(|(n, v)| match v {
+            Value::Int(x) if n == f => Some(x),
+            _ => None,
+        })
+        .last()
 }
 
 fn text(msg: &[u8], f: u32) -> Option<String> {
@@ -670,6 +658,144 @@ mod tests {
             timestamp(&ts(1796124435)).as_deref(),
             Some("2026-12-01T11:27:15.821Z")
         );
+        let mut bad_nanos = Vec::new();
+        put_int(&mut bad_nanos, 1, 1796124435);
+        put_int(&mut bad_nanos, 2, 1_000_000_000);
+        assert_eq!(timestamp(&bad_nanos), None);
+        let mut year_10000 = Vec::new();
+        put_int(&mut year_10000, 1, 253_402_300_800);
+        assert_eq!(timestamp(&year_10000), None);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("agent-sessions-agy-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn extract_keeps_steps_and_stops_at_the_first_name_of_each_model() {
+        let dir = temp_dir("extract");
+        let path = dir.join("c.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "create table steps (idx integer, step_type integer, status integer, \
+               step_payload blob, error_details blob);
+             create table gen_metadata (idx integer, data blob);
+             create table trajectory_metadata_blob (id text, data blob);",
+        )
+        .unwrap();
+        let mut m = Vec::new();
+        put_int(&mut m, 11, 7);
+        let mut p = Vec::new();
+        put_bytes(&mut p, 5, &m);
+        conn.execute(
+            "insert into steps values (0, ?1, 3, ?2, null)",
+            rusqlite::params![STEP_MODEL as i64, p],
+        )
+        .unwrap();
+        for (idx, name) in [(0, "gemini-4-neon"), (1, "later-name")] {
+            let mut g = Vec::new();
+            put_int(&mut g, 3, 7);
+            put_bytes(&mut g, 19, name.as_bytes());
+            let mut data = Vec::new();
+            put_bytes(&mut data, 1, &g);
+            conn.execute(
+                "insert into gen_metadata values (?1, ?2)",
+                rusqlite::params![idx, data],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let raw = extract(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fields(&raw, RAW_STEP).count(), 1);
+        let models: Vec<_> = fields(&raw, RAW_MODEL)
+            .map(|m| (int(m, 1), text(m, 2)))
+            .collect();
+        assert_eq!(models, [(Some(7), Some("gemini-4-neon".to_string()))]);
+        // No trajectory_metadata_blob row: an empty meta, not an error.
+        assert_eq!(field(&raw, RAW_META), Some(&[][..]));
+    }
+
+    #[test]
+    fn summaries_merge_both_schemas_and_parent_table() {
+        let new = temp_dir("sum-new");
+        let old = temp_dir("sum-old");
+        let conn = rusqlite::Connection::open(new.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "create table conversation_summaries (conversation_id text, title text, \
+               parent_conversation_id text, agent_name text);
+             insert into conversation_summaries values
+               ('a', 'Title A', '', ''),
+               ('b', '', 'a', 'research');
+             create table conversation_parents (conversation_id text, parent_id text);
+             insert into conversation_parents values ('b', 'ignored'), ('c', 'a');",
+        )
+        .unwrap();
+        drop(conn);
+        let conn = rusqlite::Connection::open(old.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "create table conversation_summaries (conversation_id text, title text);
+             insert into conversation_summaries values ('d', 'Old schema');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let s = load_summaries(&[new.clone(), old.clone()]);
+        std::fs::remove_dir_all(&new).unwrap();
+        std::fs::remove_dir_all(&old).unwrap();
+        let meta = |t: Option<&str>, p: Option<&str>, a: Option<&str>| SummaryMeta {
+            title: t.map(Into::into),
+            parent_id: p.map(Into::into),
+            agent_type: a.map(Into::into),
+        };
+        assert_eq!(s["a"], meta(Some("Title A"), None, None));
+        // conversation_summaries wins over conversation_parents.
+        assert_eq!(s["b"], meta(None, Some("a"), Some("research")));
+        assert_eq!(s["c"], meta(None, Some("a"), None));
+        assert_eq!(s["d"], meta(Some("Old schema"), None, None));
+    }
+
+    #[test]
+    fn summary_meta_sets_only_known_fields() {
+        let mut raw = Vec::new();
+        let mut user = Vec::new();
+        put_bytes(&mut user, 2, b"first prompt");
+        let mut p = Vec::new();
+        put_bytes(&mut p, 19, &user);
+        put_bytes(&mut raw, RAW_STEP, &step(0, STEP_USER, &p));
+        let mut s = parse(Path::new("/x/conversations/c.db"), &raw)
+            .unwrap()
+            .summary;
+        assert_eq!(s.title, "first prompt");
+
+        let parent_only = SummaryMeta {
+            parent_id: Some("p".into()),
+            ..SummaryMeta::default()
+        };
+        assert!(parent_only.apply(&mut s));
+        assert!(!parent_only.apply(&mut s));
+        assert_eq!(
+            (s.title.as_str(), s.parent_id.as_deref()),
+            ("first prompt", Some("p"))
+        );
+        let titled = SummaryMeta {
+            title: Some("agy title".into()),
+            agent_type: Some("research".into()),
+            ..SummaryMeta::default()
+        };
+        assert!(titled.apply(&mut s));
+        assert_eq!(
+            (
+                s.title.as_str(),
+                s.parent_id.as_deref(),
+                s.agent_type.as_deref()
+            ),
+            ("agy title", Some("p"), Some("research"))
+        );
     }
 
     #[test]
@@ -735,7 +861,7 @@ mod tests {
         put_bytes(&mut model, 2, b"gemini-4-neon");
         put_bytes(&mut raw, RAW_MODEL, &model);
 
-        let p = parse(Path::new("/x/conversations/abc.db"), &raw, &HashMap::new()).unwrap();
+        let p = parse(Path::new("/x/conversations/abc.db"), &raw).unwrap();
         let s = &p.summary;
         assert_eq!(s.id, "abc");
         assert_eq!(s.cwd, "/home/u/my repo");
@@ -826,19 +952,7 @@ mod tests {
         put_bytes(&mut p, 114, &msg);
         put_bytes(&mut raw, RAW_STEP, &step(2, STEP_MESSAGE, &p));
 
-        let mut summaries = HashMap::new();
-        summaries.insert(
-            "child".into(),
-            SummaryMeta {
-                title: Some("Updated async title".into()),
-                parent_id: Some("parent-1".into()),
-                agent_type: Some("research".into()),
-            },
-        );
-        let parsed = parse(Path::new("/x/conversations/child.db"), &raw, &summaries).unwrap();
-        assert_eq!(parsed.summary.title, "Updated async title");
-        assert_eq!(parsed.summary.parent_id.as_deref(), Some("parent-1"));
-        assert_eq!(parsed.summary.agent_type.as_deref(), Some("research"));
+        let parsed = parse(Path::new("/x/conversations/child.db"), &raw).unwrap();
         assert!(parsed.events[0].is_error);
         assert_eq!(
             parsed.events[0].text.as_deref(),
@@ -899,7 +1013,7 @@ mod tests {
             put_bytes(&mut raw, RAW_MODEL, &mm);
         }
 
-        let parsed = parse(Path::new("/x/conversations/s.db"), &raw, &HashMap::new()).unwrap();
+        let parsed = parse(Path::new("/x/conversations/s.db"), &raw).unwrap();
         assert_eq!(parsed.events.len(), 2);
         assert_eq!(parsed.events[0].kind, EventKind::Subagent);
         assert_eq!(
