@@ -167,36 +167,67 @@ impl Roots {
     }
 }
 
-/// Leading components of a glob pattern that contain no glob syntax.
 /// Repo name for a session cwd: a linked worktree (`LukaBot-slot1`,
 /// `LukaBot/.claude/worktrees/agent-x`) or a subdir (`LukaBot/src/web`) maps to its main checkout
 /// (`LukaBot`). Falls back to the last path segment when no repo is found on this machine (deleted
-/// worktree outside the repo, remote source).
+/// worktree outside the repo, remote/Windows source).
 fn project_of(cwd: &str) -> String {
-    let decoded = file_uri_to_path(cwd);
-    let cwd = decoded.as_str();
-    // Walks up from paths that no longer exist too, so a deleted `.claude/worktrees/agent-x`
-    // still lands on the repo that held it.
-    let root = Path::new(cwd).ancestors().find_map(|dir| {
-        let git = dir.join(".git");
-        if git.is_dir() {
-            return Some(dir.to_path_buf());
-        }
-        let link = std::fs::read_to_string(&git).ok()?;
-        let gitdir = link.strip_prefix("gitdir:")?.trim();
-        // Submodules also use a `.git` file; only `<main>/.git/worktrees/<name>` is a worktree.
-        Some(match gitdir.rsplit_once("/.git/worktrees/") {
-            Some((main, _)) => PathBuf::from(main),
-            None => dir.to_path_buf(),
+    let norm = cwd.replace('\\', "/");
+    let path = Path::new(&norm);
+    // Only walk local absolute paths (skip empty, relative, Windows drive paths on Linux, and
+    // UNC `//...` paths so we never hit `.git` in the server's own working directory).
+    let root = if path.is_absolute() && !norm.starts_with("//") {
+        // Walks up from paths that no longer exist too, so a deleted `.claude/worktrees/agent-x`
+        // still lands on the repo that held it.
+        path.ancestors().find_map(|dir| {
+            let git = dir.join(".git");
+            if git.is_dir() {
+                return Some(dir.to_path_buf());
+            }
+            let link = std::fs::read_to_string(&git).ok()?;
+            let gitdir = link.strip_prefix("gitdir:")?.trim().replace('\\', "/");
+            let resolved = resolve_clean(dir, Path::new(&gitdir));
+            let resolved_str = resolved.to_string_lossy();
+            // Submodules also use a `.git` file; only `<main>/.git/worktrees/<name>` is a worktree.
+            Some(match resolved_str.rsplit_once("/.git/worktrees/") {
+                Some((main, _)) => PathBuf::from(main),
+                None => dir.to_path_buf(),
+            })
         })
-    });
-    let root = root.as_deref().unwrap_or(Path::new(cwd));
-    match root.file_name() {
-        Some(n) => n.to_string_lossy().into_owned(),
-        None => cwd.to_string(),
+    } else {
+        None
+    };
+    if let Some(n) = root.as_deref().and_then(Path::file_name) {
+        return n.to_string_lossy().into_owned();
     }
+    norm.split('/')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or(cwd)
+        .to_string()
 }
 
+/// Joins `target` onto `base` (when relative) and resolves `.` / `..` lexically without requiring
+/// the target path to exist on disk.
+fn resolve_clean(base: &Path, target: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        base.to_path_buf()
+    };
+    for c in target.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Leading components of a glob pattern that contain no glob syntax.
 pub fn literal_prefix(pat: &str) -> PathBuf {
     Path::new(pat)
         .components()
@@ -272,6 +303,7 @@ pub fn stat(p: &Path) -> (u64, u64) {
     let (wal_mtime, wal_nanos, wal_size) = one(Path::new(&wal));
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for v in [
+        mtime,
         size,
         u64::from(nanos),
         wal_size,
@@ -553,6 +585,19 @@ pub fn build(
                 };
                 summary.tags = std::mem::take(&mut s.tags);
                 summary.source = std::mem::take(&mut s.source);
+                // Preserve agy metadata that came from conversation_summaries.db if that row is
+                // no longer present on disk when an archived session is resummarized.
+                if agent == Agent::Agy && !agy_summaries.contains_key(&summary.id) {
+                    if !s.title.is_empty() && s.title != "(untitled)" {
+                        summary.title = std::mem::take(&mut s.title);
+                    }
+                    if summary.parent_id.is_none() {
+                        summary.parent_id = s.parent_id.take();
+                    }
+                    if summary.agent_type.is_none() {
+                        summary.agent_type = s.agent_type.take();
+                    }
+                }
                 summary.archived = true;
                 return Some((
                     path,
@@ -792,22 +837,24 @@ pub fn build(
         })
         .collect();
     *DEDUPED.lock().unwrap_or_else(PoisonError::into_inner) = deduped.into_iter().collect();
-    // Link children.
+    // Link children in chronological order (oldest started first), so fallback subagent matching
+    // aligns with spawn order in the parent session.
     let mut by_key: HashMap<(Agent, String), usize> = HashMap::new();
     for (i, s) in sessions.iter().enumerate() {
         by_key.insert((s.agent, s.id.clone()), i);
     }
-    let links: Vec<(usize, String)> = sessions
+    let mut links: Vec<(usize, Option<String>, String)> = sessions
         .iter()
         .filter_map(|s| {
             s.parent_id.as_ref().and_then(|p| {
                 by_key
                     .get(&(s.agent, p.clone()))
-                    .map(|&pi| (pi, s.id.clone()))
+                    .map(|&pi| (pi, s.started.clone(), s.id.clone()))
             })
         })
         .collect();
-    for (pi, cid) in links {
+    links.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    for (pi, _, cid) in links {
         if !sessions[pi].children.contains(&cid) {
             sessions[pi].children.push(cid);
         }
@@ -830,20 +877,44 @@ mod tests {
         let base = std::env::temp_dir().join(format!("agent-sessions-proj-{}", std::process::id()));
         let main = base.join("Repo");
         let slot = base.join("Repo-slot1");
+        let rel_wt = main.join(".claude/worktrees/agent-rel");
         std::fs::create_dir_all(main.join(".git")).unwrap();
         std::fs::create_dir_all(main.join("src/web")).unwrap();
         std::fs::create_dir_all(&slot).unwrap();
+        std::fs::create_dir_all(&rel_wt).unwrap();
         let link = format!("gitdir: {}/.git/worktrees/Repo-slot1\n", main.display());
         std::fs::write(slot.join(".git"), link).unwrap();
+        std::fs::write(
+            rel_wt.join(".git"),
+            "gitdir: ../../../.git/worktrees/agent-rel\n",
+        )
+        .unwrap();
         let p = |rel: &str| project_of(&base.join(rel).to_string_lossy());
 
         assert_eq!(p("Repo"), "Repo");
         assert_eq!(p("Repo/src/web"), "Repo");
         assert_eq!(p("Repo-slot1"), "Repo");
         assert_eq!(p("Repo-slot1/src/android"), "Repo");
+        // Linked worktree using a relative gitdir (Git 2.48+ worktree.useRelativePaths).
+        assert_eq!(p("Repo/.claude/worktrees/agent-rel"), "Repo");
         // Agent worktree already removed from disk.
         assert_eq!(p("Repo/.claude/worktrees/agent-a1"), "Repo");
         assert_eq!(project_of("/nowhere/elsewhere"), "elsewhere");
+        // Windows paths (WSL / Windows-side CLIs) and UNC paths.
+        assert_eq!(
+            project_of(r"C:\Users\luki2\RiderProjects\LukaBot"),
+            "LukaBot"
+        );
+        assert_eq!(
+            project_of(r"C:\Users\luki2\RiderProjects\LukaBot\"),
+            "LukaBot"
+        );
+        assert_eq!(
+            project_of(r"\\wsl.localhost\ubuntu-24.04\home\u\dazzling-mclaren-8fd947"),
+            "dazzling-mclaren-8fd947"
+        );
+        assert_eq!(project_of(""), "");
+        assert_eq!(project_of("/"), "/");
         std::fs::remove_dir_all(&base).ok();
     }
 

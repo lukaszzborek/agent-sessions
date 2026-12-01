@@ -46,24 +46,31 @@ pub fn load_summaries(agy_homes: &[PathBuf]) -> HashMap<String, SummaryMeta> {
                     let Ok(id) = r.get::<_, String>(0) else {
                         continue;
                     };
-                    let meta = SummaryMeta {
-                        title: r
-                            .get::<_, Option<String>>(1)
-                            .ok()
-                            .flatten()
-                            .filter(|s| !s.trim().is_empty()),
-                        parent_id: r
-                            .get::<_, Option<String>>(2)
-                            .ok()
-                            .flatten()
-                            .filter(|s| !s.trim().is_empty()),
-                        agent_type: r
-                            .get::<_, Option<String>>(3)
-                            .ok()
-                            .flatten()
-                            .filter(|s| !s.trim().is_empty()),
-                    };
-                    out.insert(id, meta);
+                    let entry = out.entry(id).or_default();
+                    if let Some(t) = r
+                        .get::<_, Option<String>>(1)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        entry.title = Some(t);
+                    }
+                    if let Some(p) = r
+                        .get::<_, Option<String>>(2)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        entry.parent_id = Some(p);
+                    }
+                    if let Some(a) = r
+                        .get::<_, Option<String>>(3)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        entry.agent_type = Some(a);
+                    }
                 }
             }
         } else if let Ok(mut stmt) =
@@ -74,12 +81,14 @@ pub fn load_summaries(agy_homes: &[PathBuf]) -> HashMap<String, SummaryMeta> {
                     let Ok(id) = r.get::<_, String>(0) else {
                         continue;
                     };
-                    let title = r
+                    if let Some(title) = r
                         .get::<_, Option<String>>(1)
                         .ok()
                         .flatten()
-                        .filter(|s| !s.trim().is_empty());
-                    out.entry(id).or_default().title = title;
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        out.entry(id).or_default().title = Some(title);
+                    }
                 }
             }
         }
@@ -156,7 +165,9 @@ pub fn extract(path: &Path) -> anyhow::Result<Vec<u8>> {
         let mut stmt = tx.prepare("select data from gen_metadata order by idx")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            let data: Vec<u8> = r.get(0)?;
+            let Some(data) = r.get::<_, Option<Vec<u8>>>(0)? else {
+                continue;
+            };
             let Some(g) = field(&data, 1) else { continue };
             if let (Some(n), Some(name)) = (int(g, 3), text(g, 19)) {
                 models.insert(n, name);
@@ -346,9 +357,11 @@ pub fn parse(
                     .and_then(|r| field(r, 2))
                     .and_then(|r| text(r, 1))
                     .unwrap_or_default();
-                let err_msg = field(step, 5)
-                    .and_then(|err| text(err, 2).or_else(|| text(err, 3)))
-                    .filter(|s| !s.trim().is_empty());
+                let err_msg = field(step, 5).and_then(|err| {
+                    text(err, 2)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| text(err, 3).filter(|s| !s.trim().is_empty()))
+                });
                 if let Some(err) = err_msg {
                     if out.trim().is_empty() {
                         out = err;
@@ -567,6 +580,45 @@ fn put_bytes(out: &mut Vec<u8>, f: u32, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
+/// Convert a `file://` URI to a local filesystem path, decoding `%XX` escapes and stripping the
+/// leading slash before a Windows drive letter (`/C:/...` -> `C:/...`). Non-URIs pass through.
+fn file_uri_to_path(s: &str) -> String {
+    let Some(rest) = s.strip_prefix("file://") else {
+        return s.to_string();
+    };
+    let rest = rest
+        .strip_prefix("localhost")
+        .filter(|r| r.starts_with('/'))
+        .unwrap_or(rest);
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let raw = rest.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex(raw[i + 1]), hex(raw[i + 2])) {
+                bytes.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&bytes);
+    let b = decoded.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        decoded[1..].to_string()
+    } else {
+        decoded.into_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,6 +644,24 @@ mod tests {
             put_bytes(&mut s, 5, e);
         }
         s
+    }
+
+    #[test]
+    fn file_uri_decoding() {
+        assert_eq!(
+            file_uri_to_path("file:///home/u/My%20Repo"),
+            "/home/u/My Repo"
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/home/u/repo"),
+            "/home/u/repo"
+        );
+        assert_eq!(file_uri_to_path("file:///home/u/caf%C3%A9"), "/home/u/café");
+        assert_eq!(
+            file_uri_to_path("file:///C:/Users/me/repo"),
+            "C:/Users/me/repo"
+        );
+        assert_eq!(file_uri_to_path("/plain/path"), "/plain/path");
     }
 
     #[test]
@@ -702,7 +772,7 @@ mod tests {
     fn error_details_read_file_false_positive_and_task_notification() {
         let mut raw = Vec::new();
 
-        // 1) read_file with error_details and empty payload.140.2.1 -> surfaces error message.
+        // 1) read_file with error_details (blank field 2, message in field 3) -> surfaces field 3.
         let mut call_err = Vec::new();
         put_bytes(&mut call_err, 1, b"c_err");
         put_bytes(&mut call_err, 2, b"read_file");
@@ -712,7 +782,8 @@ mod tests {
         let mut p = Vec::new();
         put_bytes(&mut p, 5, &m);
         let mut err = Vec::new();
-        put_bytes(&mut err, 2, b"file does not exist");
+        put_bytes(&mut err, 2, b"  ");
+        put_bytes(&mut err, 3, b"file does not exist");
         put_bytes(
             &mut raw,
             RAW_STEP,

@@ -51,7 +51,7 @@ Anything else is added as a [source](#sources).
 
 ## What it shows
 
-**List** - all sessions, filterable by source, tag, skill, hook and free text. Sessions active in the last 2 min get a green dot, archived ones 🗄.
+**List** - all sessions, filterable by source, project, model, tag, skill, hook and free text. Sessions active in the last 2 min get a green dot, archived ones 🗄. Project names fold git worktrees and subdirectories into their main checkout.
 
 **Session** - three modes:
 
@@ -68,11 +68,11 @@ and Codex (read from its logs); these show only that agent's usage, to the hour.
 **Compare** (`#/compare`) - sessions sharing a tag side by side, grouped by a tag family. See [tags](#tags).
 
 Cost: Pi logs carry their own cost; for Claude, Codex and agy it is computed from token usage and the [price table](#prices).
+Tokens and cost are attributed per API call, so a session that switched models is split between them.
 
 agy keeps each conversation as a SQLite db of undocumented protobuf records. The parser reads prompts, replies, thinking,
 tool calls and results, background task notifications, token usage and the model; titles and subagent parent links come
 from `conversation_summaries.db`.
-Tokens and cost are attributed per API call, so a session that switched models is split between them.
 
 ## Storage and live updates
 
