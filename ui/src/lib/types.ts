@@ -1,4 +1,4 @@
-export type Agent = 'claude' | 'codex' | 'pi'
+export type Agent = 'claude' | 'codex' | 'pi' | 'agy'
 export interface Usage { input: number; output: number; cache_read: number; cache_write: number; cache_write_1h: number; reasoning: number }
 export type Kind = 'user' | 'assistant' | 'thinking' | 'tool_call' | 'tool_result' | 'subagent' | 'model_change' | 'compaction' | 'system'
 export interface Event {
@@ -6,7 +6,7 @@ export interface Event {
   text?: string; truncated?: boolean; is_error?: boolean; usage?: Usage; cost?: number; context?: number; child_session_id?: string; meta?: Record<string, any>
 }
 export interface Session {
-  agent: Agent; id: string; path: string; cwd: string; title: string; started?: string; ended?: string
+  agent: Agent; id: string; path: string; cwd: string; project: string; title: string; started?: string; ended?: string
   models: string[]; user_msgs: number; assistant_msgs: number; tool_calls: number; tools: [string, number][]
   usage: Usage; cost?: number; parent_id?: string; children: string[]; git_branch?: string; archived?: boolean; version?: string; spawn_tool_call_id?: string
   hooks: [string, number][]; skills: [string, number][]; cmds: [string, number][]; subagents: [string, number][]; agent_type?: string

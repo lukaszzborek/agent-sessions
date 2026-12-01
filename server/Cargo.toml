@@ -17,7 +17,7 @@ walkdir = "2"
 dirs = "7"
 anyhow = "1"
 tower-http = { version = "0.7", features = ["compression-gzip"] }
-# only for reading rtk's history.db: turso locks a file exclusively, which would block rtk writing it
+# for reading rtk's history.db and agy's conversation/summary dbs: turso locks a file exclusively, which would block them writing it
 rusqlite = { version = "0.41", features = ["bundled"] }
 turso = { version = "0.8.1", default-features = false }
 pollster = "1"

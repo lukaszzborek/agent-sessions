@@ -8,13 +8,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use turso::Connection;
 use walkdir::WalkDir;
 
 /// Bump when SessionSummary gains fields so stale DB rows get reparsed from stored raw.
-const VERSION: u32 = 15;
+const VERSION: u32 = 16;
+
+// cwd -> `project_of`, kept across builds because it reads `.git` files and the watcher rebuilds
+// often. A repo created after its first session shows under the cwd's last segment until restart.
+static PROJECTS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
 // Summed across builds so the watcher's per-change rebuilds are reported periodically, not one line each.
 static FILES_READ: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -86,11 +90,15 @@ impl Roots {
             db_file: data.join("sessions.db"),
         })
     }
-    pub fn codex_homes(&self) -> Vec<PathBuf> {
+    /// Parent dirs of `agent`'s session dirs, each once: where codex keeps `session_index.jsonl`
+    /// and agy `conversation_summaries.db`.
+    pub fn homes(&self, agent: Agent) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
         self.all()
             .into_iter()
-            .filter(|(a, _)| *a == Agent::Codex)
+            .filter(|(a, _)| *a == agent)
             .filter_map(|(_, p)| p.parent().map(Path::to_path_buf))
+            .filter(|p| seen.insert(p.clone()))
             .collect()
     }
     /// (agent, session dir); globs resolved fresh each call so new dirs are picked up by the
@@ -102,6 +110,7 @@ impl Roots {
                 (Agent::Claude, &s.claude),
                 (Agent::Codex, &s.codex),
                 (Agent::Pi, &s.pi),
+                (Agent::Agy, &s.agy),
             ] {
                 let Some(pat) = pat else { continue };
                 // Only `pat` is a glob; the base path may legitimately contain `[`, `*`, `?`.
@@ -127,7 +136,7 @@ impl Roots {
     /// removed source below it.
     fn source_of(&self, path: &Path) -> Option<&Source> {
         let depth = |s: &Source| {
-            [&s.claude, &s.codex, &s.pi]
+            [&s.claude, &s.codex, &s.pi, &s.agy]
                 .into_iter()
                 .flatten()
                 .map(|pat| s.path.join(literal_prefix(pat)))
@@ -155,6 +164,67 @@ impl Roots {
     pub fn run_dir_of(&self, path: &Path) -> Option<PathBuf> {
         self.meta_of(path)?.parent().map(Path::to_path_buf)
     }
+}
+
+/// Repo name for a session cwd: a linked worktree (`app-slot1`, `app/.claude/worktrees/agent-x`)
+/// or a subdir (`app/src/web`) maps to its main checkout (`app`). Falls back to the last path segment when no repo is found on this machine (deleted
+/// worktree outside the repo, remote/Windows source).
+fn project_of(cwd: &str) -> String {
+    let norm = cwd.replace('\\', "/");
+    let path = Path::new(&norm);
+    // Only walk local absolute paths (skip empty, relative, Windows drive paths on Linux, and
+    // UNC `//...` paths so we never hit `.git` in the server's own working directory).
+    let root = if path.is_absolute() && !norm.starts_with("//") {
+        // Walks up from paths that no longer exist too, so a deleted `.claude/worktrees/agent-x`
+        // still lands on the repo that held it.
+        path.ancestors().find_map(|dir| {
+            let git = dir.join(".git");
+            if git.is_dir() {
+                return Some(dir.to_path_buf());
+            }
+            let link = std::fs::read_to_string(&git).ok()?;
+            let gitdir = link.strip_prefix("gitdir:")?.trim().replace('\\', "/");
+            let resolved = resolve_clean(dir, Path::new(&gitdir));
+            // Submodules also use a `.git` file; only `<main>/.git/worktrees/<name>` is a worktree.
+            // Matched by component, as the joined path has `\` separators on Windows.
+            let parts: Vec<_> = resolved.iter().collect();
+            let main = parts
+                .windows(2)
+                .rposition(|w| w[0] == ".git" && w[1] == "worktrees")
+                .map(|i| parts[..i].iter().collect::<PathBuf>());
+            Some(main.unwrap_or_else(|| dir.to_path_buf()))
+        })
+    } else {
+        None
+    };
+    if let Some(n) = root.as_deref().and_then(Path::file_name) {
+        return n.to_string_lossy().into_owned();
+    }
+    norm.split('/')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or(cwd)
+        .to_string()
+}
+
+/// Joins `target` onto `base` (when relative) and resolves `.` / `..` lexically without requiring
+/// the target path to exist on disk.
+fn resolve_clean(base: &Path, target: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        base.to_path_buf()
+    };
+    for c in target.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Leading components of a glob pattern that contain no glob syntax.
@@ -193,43 +263,93 @@ pub struct Index {
     pub by_key: HashMap<(Agent, String), usize>,
 }
 
-fn jsonl_files(root: &Path) -> Vec<PathBuf> {
+fn session_files(agent: Agent, root: &Path) -> Vec<PathBuf> {
     if !root.exists() {
         return vec![];
     }
+    let ext = match agent {
+        Agent::Agy => "db",
+        _ => "jsonl",
+    };
     WalkDir::new(root)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
-        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == ext))
         .map(|e| e.into_path())
         .collect()
 }
 
+/// `(mtime, size)` of a session file, compared only for equality to spot changes. For an agy `.db`
+/// the second value is not a size but a fingerprint of the db and its `-wal`, and the mtime is
+/// the later of the two.
 pub fn stat(p: &Path) -> (u64, u64) {
-    let m = std::fs::metadata(p).ok();
-    let mtime = m
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    (mtime, m.map(|m| m.len()).unwrap_or(0))
+    let one = |p: &Path| {
+        let m = std::fs::metadata(p).ok();
+        let dur = m
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        let secs = dur.map(|d| d.as_secs()).unwrap_or(0);
+        let nanos = dur.map(|d| d.subsec_nanos()).unwrap_or(0);
+        (secs, nanos, m.map(|m| m.len()).unwrap_or(0))
+    };
+    let (mtime, nanos, size) = one(p);
+    if p.extension().is_none_or(|x| x != "db") {
+        return (mtime, size);
+    }
+    // A SQLite db in WAL mode takes new writes in `<db>-wal`; after a non-truncating checkpoint
+    // SQLite reuses WAL frames without changing file size, so include sub-second mtimes in a
+    // deterministic 63-bit fingerprint (fits in SQLite signed INTEGER).
+    let mut wal = p.as_os_str().to_owned();
+    wal.push("-wal");
+    let (wal_mtime, wal_nanos, wal_size) = one(Path::new(&wal));
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for v in [
+        mtime,
+        size,
+        u64::from(nanos),
+        wal_size,
+        wal_mtime,
+        u64::from(wal_nanos),
+    ] {
+        for b in v.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    (mtime.max(wal_mtime), h & 0x7fff_ffff_ffff_ffff)
 }
 
-/// path -> (mtime, size) of every session file on disk; cheap change detection for the watcher
+/// Session content as its parser takes it: the file itself, or for agy a snapshot of its db.
+fn read_file(agent: Agent, path: &Path) -> anyhow::Result<Vec<u8>> {
+    match agent {
+        Agent::Agy => parsers::agy::extract(path),
+        _ => Ok(std::fs::read(path)?),
+    }
+}
+
+/// path -> [`stat`] of every session file on disk; cheap change detection for the watcher
 pub fn snapshot(roots: &Roots) -> HashMap<PathBuf, (u64, u64)> {
     let files: Vec<PathBuf> = roots
         .all()
         .into_iter()
-        .flat_map(|(_, r)| jsonl_files(&r))
+        .flat_map(|(agent, r)| session_files(agent, &r))
         .collect();
     // The meta file lands after the session files are copied out, so its arrival must trigger a
     // re-tag.
     let metas: Vec<PathBuf> = files.iter().filter_map(|p| roots.meta_of(p)).collect();
+    // agy generates titles and parent links asynchronously in `conversation_summaries.db`.
+    let agy_dbs: Vec<PathBuf> = roots
+        .homes(Agent::Agy)
+        .into_iter()
+        .map(|h| h.join("conversation_summaries.db"))
+        .filter(|p| p.exists())
+        .collect();
     files
         .into_iter()
         .chain(metas)
+        .chain(agy_dbs)
         .map(|p| {
             let m = stat(&p);
             (p, m)
@@ -249,12 +369,13 @@ pub fn parse_bytes(
         Agent::Claude => parsers::claude::parse(path, data, skip),
         Agent::Codex => parsers::codex::parse(path, data, titles),
         Agent::Pi => parsers::pi::parse(path, data),
+        Agent::Agy => parsers::agy::parse(path, data),
     }
 }
 
 /// Session file content: the file on disk, else the copy stored in the db.
-pub fn read_source(path: &Path, conn: &Mutex<Connection>) -> Option<Vec<u8>> {
-    std::fs::read(path)
+pub fn read_source(agent: Agent, path: &Path, conn: &Mutex<Connection>) -> Option<Vec<u8>> {
+    read_file(agent, path)
         .ok()
         .or_else(|| db::raw(&lock(conn), path))
 }
@@ -415,7 +536,13 @@ pub fn build(
     // Price change must recompute stored costs, same as a parser change.
     let version = VERSION ^ crate::pricing::fingerprint();
     let prev = &*rows;
-    let titles = parsers::codex::load_titles(&roots.codex_homes());
+    let titles = parsers::codex::load_titles(&roots.homes(Agent::Codex));
+    let agy_summaries = parsers::agy::load_summaries(&roots.homes(Agent::Agy));
+    // agy writes titles and parent links to `conversation_summaries.db` after the conversation db
+    // itself stops changing, so they are applied here to every agy row, not only reparsed ones.
+    let apply_agy = |s: &mut SessionSummary| {
+        s.agent == Agent::Agy && agy_summaries.get(&s.id).is_some_and(|m| m.apply(s))
+    };
     // Dropping an idle file from the live set makes this build read and store it whole.
     LIVE.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -425,7 +552,7 @@ pub fn build(
     // times; keyed by path so it is indexed once.
     let mut found: HashMap<PathBuf, Agent> = HashMap::new();
     for (agent, root) in roots.all() {
-        for p in jsonl_files(&root) {
+        for p in session_files(agent, &root) {
             found.insert(p, agent);
         }
     }
@@ -462,6 +589,14 @@ pub fn build(
                 };
                 summary.tags = std::mem::take(&mut s.tags);
                 summary.source = std::mem::take(&mut s.source);
+                // agy's title and parent link are not in the stored blob, and
+                // `conversation_summaries.db` may have dropped this conversation since; fields it
+                // still has are applied again below.
+                if agent == Agent::Agy {
+                    summary.title = std::mem::take(&mut s.title);
+                    summary.parent_id = s.parent_id.take();
+                    summary.agent_type = s.agent_type.take();
+                }
                 summary.archived = true;
                 return Some((
                     path,
@@ -488,7 +623,7 @@ pub fn build(
                     return Some((path, Outcome::Live(s)));
                 }
             }
-            let data = match std::fs::read(&path) {
+            let data = match read_file(agent, &path) {
                 Ok(d) => d,
                 Err(e) => {
                     // Present but unreadable (locked, permissions): the stored copy beats losing
@@ -558,6 +693,7 @@ pub fn build(
                     s.source = src.to_string();
                     dirty = true;
                 }
+                dirty |= apply_agy(&mut s);
                 if dirty {
                     // Keeps the row's own version: an unreadable file falls back to a stale row.
                     if let Some(r) = rows.get_mut(&path) {
@@ -574,6 +710,7 @@ pub fn build(
                     .or_else(|| rows.get(&path).map(|r| r.summary.tags.clone()))
                     .unwrap_or_default();
                 row.summary.source = source.unwrap_or(USER_SOURCE).to_string();
+                apply_agy(&mut row.summary);
                 let saved = db::upsert(tx, &path, &row, &blob);
                 FILES_READ
                     .lock()
@@ -599,6 +736,7 @@ pub fn build(
                 if let Some(src) = source {
                     row.summary.source = src.to_string();
                 }
+                apply_agy(&mut row.summary);
                 db::update_summary(tx, &path, version, &row.summary);
                 sessions.push(row.summary.clone());
                 rows.insert(path, row);
@@ -608,7 +746,12 @@ pub fn build(
     db::commit(tx);
     let manual = db::load_tags(tx);
     drop(guard);
+    let mut projects = PROJECTS.lock().unwrap_or_else(PoisonError::into_inner);
     for s in sessions.iter_mut() {
+        s.project = projects
+            .entry(s.cwd.clone())
+            .or_insert_with(|| project_of(&s.cwd))
+            .clone();
         if let Some(t) = manual.get(&(s.agent, s.id.clone())) {
             for x in t {
                 if !s.tags.contains(x) {
@@ -617,6 +760,7 @@ pub fn build(
             }
         }
     }
+    drop(projects);
 
     // Drop empty sessions (no user and no assistant messages).
     sessions.retain(|s| s.user_msgs + s.assistant_msgs > 0 || s.parent_id.is_some());
@@ -649,7 +793,7 @@ pub fn build(
                     };
                     let p = match live {
                         Some(p) => p,
-                        None => read_source(&s.path, conn).and_then(|data| {
+                        None => read_source(s.agent, &s.path, conn).and_then(|data| {
                             parse_bytes(s.agent, &s.path, &data, &titles, &skip).ok()
                         })?,
                     }
@@ -670,22 +814,25 @@ pub fn build(
         })
         .collect();
     *DEDUPED.lock().unwrap_or_else(PoisonError::into_inner) = deduped.into_iter().collect();
-    // Link children.
+    // Link children in chronological order (oldest started first), so fallback subagent matching
+    // aligns with spawn order in the parent session.
     let mut by_key: HashMap<(Agent, String), usize> = HashMap::new();
     for (i, s) in sessions.iter().enumerate() {
         by_key.insert((s.agent, s.id.clone()), i);
     }
-    let links: Vec<(usize, String)> = sessions
+    let mut links: Vec<(usize, Option<String>, String)> = sessions
         .iter()
         .filter_map(|s| {
             s.parent_id.as_ref().and_then(|p| {
                 by_key
                     .get(&(s.agent, p.clone()))
-                    .map(|&pi| (pi, s.id.clone()))
+                    .map(|&pi| (pi, s.started.clone(), s.id.clone()))
             })
         })
         .collect();
-    for (pi, cid) in links {
+    // Undated children last, so they cannot take the first spawn event of a dated sibling.
+    links.sort_by(|a, b| (a.1.is_none(), &a.1, &a.2).cmp(&(b.1.is_none(), &b.1, &b.2)));
+    for (pi, _, cid) in links {
         if !sessions[pi].children.contains(&cid) {
             sessions[pi].children.push(cid);
         }
@@ -702,6 +849,83 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktrees_and_subdirs_map_to_main_repo() {
+        let base = std::env::temp_dir().join(format!("agent-sessions-proj-{}", std::process::id()));
+        let main = base.join("Repo");
+        let slot = base.join("Repo-slot1");
+        let rel_wt = main.join(".claude/worktrees/agent-rel");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        std::fs::create_dir_all(main.join("src/web")).unwrap();
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::create_dir_all(&rel_wt).unwrap();
+        let link = format!("gitdir: {}/.git/worktrees/Repo-slot1\n", main.display());
+        std::fs::write(slot.join(".git"), link).unwrap();
+        std::fs::write(
+            rel_wt.join(".git"),
+            "gitdir: ../../../.git/worktrees/agent-rel\n",
+        )
+        .unwrap();
+        let p = |rel: &str| project_of(&base.join(rel).to_string_lossy());
+
+        assert_eq!(p("Repo"), "Repo");
+        assert_eq!(p("Repo/src/web"), "Repo");
+        assert_eq!(p("Repo-slot1"), "Repo");
+        assert_eq!(p("Repo-slot1/src/android"), "Repo");
+        // Linked worktree using a relative gitdir (Git 2.48+ worktree.useRelativePaths).
+        assert_eq!(p("Repo/.claude/worktrees/agent-rel"), "Repo");
+        // Agent worktree already removed from disk.
+        assert_eq!(p("Repo/.claude/worktrees/agent-a1"), "Repo");
+        assert_eq!(project_of("/nowhere/elsewhere"), "elsewhere");
+        // Windows paths (WSL / Windows-side CLIs) and UNC paths.
+        assert_eq!(project_of(r"C:\Users\me\src\app"), "app");
+        assert_eq!(project_of(r"C:\Users\me\src\app\"), "app");
+        assert_eq!(
+            project_of(r"\\wsl.localhost\ubuntu-24.04\home\u\dazzling-mclaren-8fd947"),
+            "dazzling-mclaren-8fd947"
+        );
+        assert_eq!(project_of(""), "");
+        assert_eq!(project_of("/"), "/");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn db_stat_changes_with_wal_edits_of_the_same_size() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("agent-sessions-stat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("c.db");
+        let wal = dir.join("c.db-wal");
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(&wal, b"frame-a").unwrap();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_796_124_435);
+        let touch = |p: &Path, t: SystemTime| {
+            File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap()
+        };
+        touch(&db, t0);
+        touch(&wal, t0);
+        let a = stat(&db);
+        // A checkpoint reuses WAL frames: same size, mtime moves by less than a second.
+        std::fs::write(&wal, b"frame-b").unwrap();
+        touch(&wal, t0 + Duration::from_millis(300));
+        let b = stat(&db);
+        let txt = dir.join("s.jsonl");
+        std::fs::write(&txt, b"12345").unwrap();
+        let plain = stat(&txt);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!((a.0, b.0), (1_796_124_435, 1_796_124_435));
+        assert_ne!(a.1, b.1);
+        // Stored in a signed SQLite INTEGER.
+        assert!(i64::try_from(a.1).is_ok() && i64::try_from(b.1).is_ok());
+        assert_eq!(plain.1, 5);
+    }
 
     fn fixture(ts: &str, requests: &[&str]) -> String {
         requests

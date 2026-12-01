@@ -199,6 +199,7 @@ pub fn parse(path: &Path, data: &[u8]) -> anyhow::Result<Parsed> {
         id: sid,
         path: path.to_path_buf(),
         cwd,
+        project: String::new(),
         title: title.unwrap_or_else(|| "(untitled)".into()),
         started: None,
         ended: None,

@@ -7,6 +7,8 @@ pub enum Agent {
     Claude,
     Codex,
     Pi,
+    /// Antigravity CLI.
+    Agy,
 }
 
 impl Agent {
@@ -15,6 +17,7 @@ impl Agent {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::Pi => "pi",
+            Agent::Agy => "agy",
         }
     }
     pub fn parse(s: &str) -> Option<Agent> {
@@ -22,6 +25,7 @@ impl Agent {
             "claude" => Some(Agent::Claude),
             "codex" => Some(Agent::Codex),
             "pi" => Some(Agent::Pi),
+            "agy" => Some(Agent::Agy),
             _ => None,
         }
     }
@@ -144,6 +148,10 @@ pub struct SessionSummary {
     #[serde(serialize_with = "path_lossy")]
     pub path: PathBuf,
     pub cwd: String,
+    /// Repo name of `cwd`, with worktrees and subdirs folded into their main checkout. Set by the
+    /// indexer.
+    #[serde(default)]
+    pub project: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started: Option<String>,
@@ -262,7 +270,13 @@ pub fn truncate_events(events: &mut [Event]) {
 pub fn is_shell_tool(name: &str) -> bool {
     matches!(
         name,
-        "Bash" | "bash" | "shell" | "exec_command" | "shell_command" | "local_shell"
+        "Bash"
+            | "bash"
+            | "shell"
+            | "exec_command"
+            | "shell_command"
+            | "local_shell"
+            | "run_command"
     )
 }
 
@@ -450,7 +464,7 @@ pub fn annotate_shell(events: &mut [Event]) {
                 .filter_map(|x| x.as_str())
                 .collect::<Vec<_>>()
                 .join(" "),
-            _ => match v["cmd"].as_str() {
+            _ => match v["cmd"].as_str().or(v["CommandLine"].as_str()) {
                 Some(s) => s.to_string(),
                 None => continue,
             },
@@ -559,7 +573,7 @@ fn subagent_type(e: &Event) -> String {
 
 pub fn sorted_counts(m: std::collections::BTreeMap<String, u32>) -> Vec<(String, u32)> {
     let mut v: Vec<(String, u32)> = m.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|a| std::cmp::Reverse(a.1));
     v
 }
 

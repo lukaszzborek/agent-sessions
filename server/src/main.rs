@@ -180,7 +180,7 @@ async fn main() -> anyhow::Result<()> {
         index.sessions.iter().filter(|s| s.archived).count(),
         t0.elapsed().as_secs_f32()
     );
-    let titles = parsers::codex::load_titles(&roots.codex_homes());
+    let titles = parsers::codex::load_titles(&roots.homes(Agent::Codex));
     let (changed, _) = tokio::sync::broadcast::channel(16);
     let state = Arc::new(AppState {
         roots,
@@ -416,7 +416,7 @@ async fn parse_session(
                 return Ok(c.parsed.clone());
             }
             drop(cached);
-            let data = index::read_source(path, &st.db)
+            let data = index::read_source(summary.agent, path, &st.db)
                 .ok_or_else(|| anyhow::anyhow!("no source on disk or in db"))?;
             let parsed = Arc::new(index::parse_bytes(
                 summary.agent,
@@ -435,12 +435,15 @@ async fn parse_session(
         })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    // Keep children links from the index (computed across files).
+    // Keep children links and summary metadata from the index (computed across files).
     let mut s = parsed.summary.clone();
     s.request_ids.clear();
     s.children = indexed.children;
     s.title = indexed.title;
+    s.parent_id = indexed.parent_id;
+    s.agent_type = indexed.agent_type;
     s.archived = indexed.archived;
+    s.project = indexed.project;
     let mut events = parsed.events.clone();
     // Link subagent spawn events to children via child's spawn_tool_call_id.
     {

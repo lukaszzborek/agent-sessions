@@ -500,6 +500,7 @@ impl Claude {
             id,
             path: self.path.clone(),
             cwd: self.cwd.clone(),
+            project: String::new(),
             title: self
                 .custom_title
                 .clone()

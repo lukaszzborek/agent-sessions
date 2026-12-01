@@ -1,12 +1,12 @@
 <script lang="ts">
   import type { Session, Agent } from './types'
-  import { fmtDate, fmtNum, fmtCost, project, totalTokens, shortHook, shortTags } from './fmt'
+  import { fmtDate, fmtNum, fmtCost, totalTokens, shortHook, shortTags } from './fmt'
   import { sourceFilter, toggleSource } from './sources.svelte'
   import { tagFilter } from './tags.svelte'
 
   let { sessions, sources, selected }: { sessions: Session[]; sources: string[]; selected: { agent: Agent; id: string } | null } = $props()
 
-  let agents = $state<Record<Agent, boolean>>({ claude: true, codex: true, pi: true })
+  let agents = $state<Record<Agent, boolean>>({ claude: true, codex: true, pi: true, agy: true })
   let q = $state('')
   let proj = $state('')
   let model = $state('')
@@ -23,7 +23,7 @@
     collapsed = n
   }
 
-  const projects = $derived([...new Set(sessions.map((s) => project(s.cwd)))].sort())
+  const projects = $derived([...new Set(sessions.map((s) => s.project))].sort())
   const models = $derived([...new Set(sessions.flatMap((s) => s.models))].sort())
   const skills = $derived([...new Set(sessions.flatMap((s) => s.skills.map((x) => x[0])))].sort())
   const hooks = $derived([...new Set(sessions.flatMap((s) => s.hooks.map((x) => x[0])))].sort())
@@ -35,7 +35,7 @@
     const match = (s: Session) =>
       agents[s.agent] &&
       (showSub || !s.parent_id) &&
-      (!proj || project(s.cwd) === proj) &&
+      (!proj || s.project === proj) &&
       (!model || s.models.includes(model)) &&
       (!skill || has(s.skills, skill)) &&
       (!hook || has(s.hooks, hook)) &&
@@ -118,7 +118,7 @@
 
 <div class="filters">
   <div class="row">
-    {#each ['claude', 'codex', 'pi'] as const as a}
+    {#each ['claude', 'codex', 'pi', 'agy'] as const as a}
       <button class:on={agents[a]} class="agent {a}" onclick={() => (agents[a] = !agents[a])}>{a}</button>
     {/each}
     <label class="dim" style="margin-left:auto"><input type="checkbox" bind:checked={showSub} /> subagents</label>
@@ -175,7 +175,7 @@
         <div class="row top">
           <span class="agent {s.agent}">{s.agent}</span>
           {#if isLive(s)}<span class="livedot" title="active in last 2 min"></span>{/if}
-          <span class="proj">{project(s.cwd)}</span>
+          <span class="proj" title={s.cwd}>{s.project}</span>
           {#if s.source !== 'user'}<span class="src" title={s.path}>{s.source}</span>{/if}
           {#if s.git_branch}<span class="dim mono branch">⎇ {s.git_branch}</span>{/if}
           {#if s.archived}<span class="dim" title="source file deleted; served from db">🗄</span>{/if}
@@ -252,6 +252,7 @@
   button.agent.on.claude { background: var(--claude); border-color: var(--claude); color: #fff; }
   button.agent.on.codex { background: var(--codex); border-color: var(--codex); color: #fff; }
   button.agent.on.pi { background: var(--pi); border-color: var(--pi); color: #fff; }
+  button.agent.on.agy { background: var(--agy); border-color: var(--agy); color: #fff; }
   button.agent:not(.on) { color: var(--fg3); }
   button.source.on { background: var(--fg3); border-color: var(--fg3); color: var(--bg); }
   button.source:not(.on) { color: var(--fg3); }
