@@ -119,21 +119,21 @@
 {#if oneLine}
   <div class="marker" style="--c:{color[e.kind]}"><span class="dim">{fmtTime(e.ts)}</span> <span class="badge">{e.text}</span></div>
 {:else}
-  <div class="card" style="--c:{color[e.kind]}" class:err={e.is_error}>
+  <div class={['card', { err: e.is_error }]} style="--c:{color[e.kind]}">
     <div class="hdr row">
       <span class="k">{label}</span>
       <span class="dim">{fmtTime(e.ts)}</span>
       {#if (e.text?.length ?? 0) > COLLAPSE}<button class="sm" onclick={() => (open = !open)}>{open ? '▴ less' : '▾ more'}</button>{/if}
-      {#if json !== undefined}<button class="sm" class:on={raw} onclick={() => (raw = !raw)} title="toggle raw JSON">raw</button>{/if}
+      {#if json !== undefined}<button class={['sm', { on: raw }]} onclick={() => (raw = !raw)} title="toggle raw JSON">raw</button>{/if}
       {#if e.kind === 'subagent' && e.meta?.description}<span class="muted">{e.meta.description}</span>{/if}
       {#if e.model && (e.kind === 'assistant' || e.kind === 'thinking')}<span class="dim mono">{e.model}</span>{/if}
       {#if e.kind === 'subagent' && (e.meta?.resolvedModel || e.meta?.model)}<span class="dim mono" title="subagent model">{e.meta.resolvedModel ?? e.meta.model}</span>{/if}
       {#if e.is_error}<span style="color:var(--err)">error</span>{/if}
       {#if dur}<span class="dim mono" title="call → result">{dur}</span>{/if}
-      {#each otel as o}<span class="otel" class:oerr={o.err} title={o.title}>{o.t}</span>{/each}
+      {#each otel as o}<span class={['otel', { oerr: o.err }]} title={o.title}>{o.t}</span>{/each}
       {#each flags as f}<span class="flag">{f}</span>{/each}
       {#if e.meta?.cmds}<span class="cmds">{e.meta.cmds.join(' · ')}</span>{/if}
-      {#if rtk}<span class="otel" class:oerr={!rtk.rows} title={rtk.title}>{rtk.t}</span>{/if}
+      {#if rtk}<span class={['otel', { oerr: !rtk.rows }]} title={rtk.title}>{rtk.t}</span>{/if}
       {#if shell?.description}<span class="muted">{shell.description}</span>{/if}
       {#if e.usage}
         <span class="dim mono" title="in / cache read / out">
@@ -153,7 +153,7 @@
     </div>
     {#if text}
       <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-      <div class="body" class:clamp={!open} role={open ? undefined : 'button'} onclick={open ? undefined : expand} title={open ? undefined : 'click to expand'}>
+      <div class={['body', { clamp: !open }]} role={open ? undefined : 'button'} onclick={open ? undefined : expand} title={open ? undefined : 'click to expand'}>
         {#if shell && !raw}
           <pre class="cmd">{shell.command}</pre>
           {#if Object.keys(shell.rest).length}<div class="json"><JsonView v={shell.rest} /></div>{/if}

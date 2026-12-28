@@ -159,7 +159,7 @@
 {:else if !detail || !s}
   <div class="pad dim">loading…</div>
 {:else}
-  <div class="head" class:nested={depth > 0} bind:this={root}>
+  <div class={['head', { nested: depth > 0 }]} bind:this={root}>
     <div class="row">
       <span class="agent {s.agent}">{s.agent}</span>
       {#if isLive}<span class="livedot" title="active in last 2 min"></span>{/if}
@@ -208,14 +208,14 @@
     <div class="row filters">
       {#if depth === 0}
         <span class="seg">
-          <button class:on={mode === 'events'} onclick={() => (mode = 'events')}>events</button>
-          <button class:on={mode === 'flow'} onclick={() => (mode = 'flow')}>flow</button>
-          <button class:on={mode === 'stats'} onclick={() => (mode = 'stats')} title="stats for this session + its subagents">stats</button>
+          <button class={{ on: mode === 'events' }} onclick={() => (mode = 'events')}>events</button>
+          <button class={{ on: mode === 'flow' }} onclick={() => (mode = 'flow')}>flow</button>
+          <button class={{ on: mode === 'stats' }} onclick={() => (mode = 'stats')} title="stats for this session + its subagents">stats</button>
         </span>
       {/if}
       {#each mode === 'stats' ? [] : kinds as k}
         {#if counts[k.k]}
-          <button class:on={show[k.k]} style="--c:{k.color}" onclick={() => (show[k.k] = !show[k.k])}>
+          <button class={{ on: show[k.k] }} style="--c:{k.color}" onclick={() => (show[k.k] = !show[k.k])}>
             <i style="background:{k.color}"></i>{k.label} {counts[k.k]}
           </button>
         {/if}

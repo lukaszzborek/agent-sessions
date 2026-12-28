@@ -298,7 +298,7 @@ pub fn parse(path: &Path, data: &[u8], titles: &HashMap<String, String>) -> anyh
                             }
                             let last = events.last_mut().expect("just ensured non-empty");
                             last.usage.get_or_insert_with(Usage::default).add(&delta);
-                            if let Some(c) = crate::pricing::cost(&model, &delta) {
+                            if let Some(c) = crate::pricing::cost(&model, &delta, ts.as_deref()) {
                                 cost += c;
                                 has_cost = true;
                                 last.cost = Some(last.cost.unwrap_or(0.0) + c);

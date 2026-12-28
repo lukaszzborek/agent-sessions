@@ -119,7 +119,7 @@
 <div class="filters">
   <div class="row">
     {#each ['claude', 'codex', 'pi', 'agy'] as const as a}
-      <button class:on={agents[a]} class="agent {a}" onclick={() => (agents[a] = !agents[a])}>{a}</button>
+      <button class={['agent', a, { on: agents[a] }]} onclick={() => (agents[a] = !agents[a])}>{a}</button>
     {/each}
     <label class="dim" style="margin-left:auto"><input type="checkbox" bind:checked={showSub} /> subagents</label>
   </div>
@@ -127,7 +127,7 @@
   {#if sources.length > 1 || sources.some((n) => !sourceFilter.on.includes(n))}
     <div class="row">
       {#each sources as n}
-        <button class:on={sourceFilter.on.includes(n)} class="source" onclick={() => toggleSource(n)} title="sessions indexed from source '{n}'">{n}</button>
+        <button class={['source', { on: sourceFilter.on.includes(n) }]} onclick={() => toggleSource(n)} title="sessions indexed from source '{n}'">{n}</button>
       {/each}
     </div>
   {/if}
@@ -167,10 +167,10 @@
 
 <ul>
   {#each filtered.slice(0, limit) as { s, depth, nkids }, i (s.agent + s.id)}
-    {@const k = s.agent + s.id}
-    {@const tot = totals.get(k)}
+    {const k = $derived(s.agent + s.id)}
+    {const tot = $derived(totals.get(k))}
     {#if dayHeaders[i]}<li class="day dim">{dayHeaders[i]}</li>{/if}
-    <li class:sel={selected?.agent === s.agent && selected?.id === s.id} class:sub={depth > 0}>
+    <li class={{ sel: selected?.agent === s.agent && selected?.id === s.id, sub: depth > 0 }}>
       <a href="#/s/{s.agent}/{encodeURIComponent(s.id)}" style:padding-left={depth ? `${12 + 14 * depth}px` : null}>
         <div class="row top">
           <span class="agent {s.agent}">{s.agent}</span>
@@ -184,7 +184,7 @@
         <div class="title">{s.title}</div>
         <div class="row meta">
           {#if nkids}
-            <button class="tog" class:open={!collapsed.has(k)} onclick={(e) => toggle(e, k)} title={collapsed.has(k) ? 'show subagents' : 'hide subagents'}>
+            <button class={['tog', { open: !collapsed.has(k) }]} onclick={(e) => toggle(e, k)} title={collapsed.has(k) ? 'show subagents' : 'hide subagents'}>
               <span class="chev">▸</span>{nkids} sub
             </button>
           {:else if s.children.length}

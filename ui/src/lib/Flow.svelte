@@ -243,9 +243,9 @@
           {/if}
         {/each}
         {#each nodes as n}
-          {@const c = color(n)}
+          {const c = $derived(color(n))}
           <a href={href(n)}>
-            <g class="node" class:ghost={n.kind === 'agent' && !n.s} class:link={!!href(n)} transform="translate({n.x},{n.y})">
+            <g class={['node', { ghost: n.kind === 'agent' && !n.s, link: !!href(n) }]} transform="translate({n.x},{n.y})">
               <title>{n.tip}</title>
               <rect width={W} height={H} rx="10" fill="var(--bg2)" stroke={c} stroke-opacity=".7" stroke-width="1.2" stroke-dasharray={n.kind === 'agent' && !n.s ? '4 3' : undefined} />
               <rect x="0" y="0" width="5" height={H} rx="2.5" fill={c} />

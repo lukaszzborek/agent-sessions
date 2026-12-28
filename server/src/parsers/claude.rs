@@ -277,7 +277,9 @@ impl Claude {
             if !uu.is_zero() && !key.is_empty() {
                 let r = self.req_usage.entry(key.clone()).or_default();
                 if uu.output >= r.0.output {
-                    r.1 = model.as_deref().and_then(|m| crate::pricing::cost(m, &uu));
+                    r.1 = model
+                        .as_deref()
+                        .and_then(|m| crate::pricing::cost(m, &uu, ts.as_deref()));
                     r.0 = uu;
                 }
                 usage_key = Some(key);
