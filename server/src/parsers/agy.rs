@@ -425,7 +425,10 @@ pub fn parse(path: &Path, data: &[u8]) -> anyhow::Result<Parsed> {
     for e in events.iter_mut() {
         let Some(u) = &e.usage else { continue };
         summary.usage.add(u);
-        e.cost = e.model.as_deref().and_then(|m| crate::pricing::cost(m, u));
+        e.cost = e
+            .model
+            .as_deref()
+            .and_then(|m| crate::pricing::cost(m, u, e.ts.as_deref()));
         if let Some(c) = e.cost {
             *summary.cost.get_or_insert(0.0) += c;
         }

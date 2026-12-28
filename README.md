@@ -191,11 +191,19 @@ cache_read = 0.07        # optional, defaults to input
 # cache_write_5m, cache_write_1h: optional, default to input
 
 ["gpt-5.6-sol"]          # ids containing a dot must be quoted
+input = 5.0
+output = 30.0
+
+[["gpt-5.6-sol".periods]] # optional, repeatable: another price for some time
+from = 2026-08-21        # first day (UTC); leave out for "since always"
+until = 2026-11-21       # last day (UTC); leave out for "from then on"
 input = 4.0
 output = 20.0
 ```
 
 The table name is a model id prefix; the longest matching prefix wins and a provider prefix (`deepseek/…`) is ignored.
+Each request is priced by its own date: the first period that covers it wins, otherwise the price above the periods applies.
+An entry replaces the whole built-in entry of that model, including its built-in periods.
 Read once at startup; changing any price recomputes the stored cost of all sessions on the next start.
 
 ### Telemetry
