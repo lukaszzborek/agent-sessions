@@ -589,13 +589,20 @@ pub fn build(
                 };
                 summary.tags = std::mem::take(&mut s.tags);
                 summary.source = std::mem::take(&mut s.source);
-                // agy's title and parent link are not in the stored blob, and
-                // `conversation_summaries.db` may have dropped this conversation since; fields it
-                // still has are applied again below.
-                if agent == Agent::Agy {
+                // Metadata kept outside the session file is not in the stored blob, and its source may
+                // be gone: agy's `conversation_summaries.db` drops conversations (fields it still
+                // has are applied again below), and a Claude subagent's `.meta.json` is deleted
+                // together with its session.
+                let metadata_gone = match agent {
+                    Agent::Agy => true,
+                    Agent::Claude => summary.agent_type.is_none() && s.agent_type.is_some(),
+                    Agent::Codex | Agent::Pi => false,
+                };
+                if metadata_gone {
                     summary.title = std::mem::take(&mut s.title);
                     summary.parent_id = s.parent_id.take();
                     summary.agent_type = s.agent_type.take();
+                    summary.spawn_tool_call_id = s.spawn_tool_call_id.take();
                 }
                 summary.archived = true;
                 return Some((
@@ -969,6 +976,51 @@ mod tests {
         let skip: HashSet<String> = sessions[0].dup_request_ids.iter().cloned().collect();
         let deduped = parse("/p/b.jsonl", &fork_data, &skip);
         assert_eq!(deduped.usage.output, 5);
+    }
+
+    #[test]
+    fn archived_subagent_keeps_its_metadata_when_reparsed() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-sessions-archived-{}", std::process::id()));
+        let subagents = dir.join(".claude/projects/p/S1/subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let path = subagents.join("agent-x.jsonl");
+        std::fs::write(&path, fixture("2026-09-01T10:00:00.000Z", &["r1"])).unwrap();
+        std::fs::write(
+            subagents.join("agent-x.meta.json"),
+            r#"{"agentType":"reviewer","description":"check it","toolUseId":"t1"}"#,
+        )
+        .unwrap();
+        // A file written just now counts as live and is not stored.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_796_124_435))
+            .unwrap();
+        let roots = Roots {
+            sources: vec![Source::home(USER_SOURCE, dir.clone())],
+            remotes: vec![],
+            db_file: dir.join("sessions.db"),
+        };
+        let conn = Mutex::new(db::open(&roots.db_file).unwrap());
+        let mut rows = HashMap::new();
+        build(&roots, &conn, &mut rows);
+
+        std::fs::remove_dir_all(dir.join(".claude")).unwrap();
+        // As after a price or parser change.
+        let row = rows.get_mut(&path).unwrap();
+        row.version = row.version.wrapping_add(1);
+        let index = build(&roots, &conn, &mut rows);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let s = &index.sessions[0];
+        assert!(s.archived);
+        assert_eq!(s.usage.output, 5);
+        assert_eq!(s.title, "[reviewer] check it");
+        assert_eq!(s.agent_type.as_deref(), Some("reviewer"));
+        assert_eq!(s.spawn_tool_call_id.as_deref(), Some("t1"));
+        assert_eq!(s.parent_id.as_deref(), Some("S1"));
     }
 
     #[test]
