@@ -111,8 +111,8 @@
       <strong>Agent Sessions</strong>
       <span class="dim">{visible.length}</span>
       <span style="flex:1"></span>
-      <a href="#/stats" class:on={view === 'stats'} class="tab">stats</a>
-      <a href="#/compare" class:on={view === 'compare'} class="tab" title="compare tagged sessions side by side">compare</a>
+      <a href="#/stats" class={['tab', { on: view === 'stats' }]}>stats</a>
+      <a href="#/compare" class={['tab', { on: view === 'compare' }]} title="compare tagged sessions side by side">compare</a>
       <button onclick={refresh} disabled={loading} title="rescan session files">{loading ? '…' : '↻'}</button>
     </header>
     <SessionList sessions={visible} {sources} selected={sel} />

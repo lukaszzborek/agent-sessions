@@ -168,7 +168,7 @@
       </div>
       <div class="bars" onmouseleave={() => (hoverDay = null)} role="presentation">
         {#each days as d (d.day)}
-          <button class="col" class:sel={selDay === d.day} class:fade={selDay && selDay !== d.day} aria-label={d.day}
+          <button class={['col', { sel: selDay === d.day, fade: selDay && selDay !== d.day }]} aria-label={d.day}
             onmouseenter={(e) => { hoverDay = d.day; tipX = e.currentTarget.offsetLeft + e.currentTarget.offsetWidth / 2 }} onclick={() => (selDay = selDay === d.day ? null : d.day)}>
             {#each d.segs as g}<i style="height:{(100 * g.v) / maxDay}%;background:{colorOf.get(g.key) ?? OTHER}"></i>{/each}
           </button>
@@ -207,7 +207,7 @@
       {@render head('day')}
       <tbody>
         {#each dayRows as d}
-          <tr class="clickable" class:selrow={selDay === d.day} onclick={() => (selDay = selDay === d.day ? null : d.day)}>
+          <tr class={['clickable', { selrow: selDay === d.day }]} onclick={() => (selDay = selDay === d.day ? null : d.day)}>
             <td class="mono">{fmtDay(d.day)}</td>{@render cols(d.agg!, maxDay)}
           </tr>
         {/each}

@@ -86,8 +86,8 @@
       <h3 class="row">
         Subagents · {label}
         <span class="seg">
-          <button class:on={order === 'value'} onclick={() => (order = 'value')}>by {label}</button>
-          <button class:on={order === 'time'} onclick={() => (order = 'time')}>by start</button>
+          <button class={{ on: order === 'value' }} onclick={() => (order = 'value')}>by {label}</button>
+          <button class={{ on: order === 'time' }} onclick={() => (order = 'time')}>by start</button>
         </span>
       </h3>
       <div class="scroll">
@@ -114,7 +114,7 @@
                 <td class="share">
                   <div class="stack" title={tipOf(r.byModel)}>
                     {#each models as m (m.key)}
-                      {@const v = val(r.byModel.get(m.key))}
+                      {const v = $derived(val(r.byModel.get(m.key)))}
                       {#if v}<i style="width:{(100 * v) / maxInst}%;background:{modelColor(m.key)}"></i>{/if}
                     {/each}
                   </div>

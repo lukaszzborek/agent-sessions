@@ -93,7 +93,7 @@
           <tr>
             <td class="mono">{g.g}</td><td>{g.n}</td><td>{g.graded ? `${g.pass}/${g.graded}` : ''}</td>
             {#each COLS as [k, , f]}
-              <td>{f(g.med[k])}{#if i}<span class="d" class:up={g.med[k] > groups[0].med[k]} class:down={g.med[k] < groups[0].med[k]}>{delta(g.med[k], groups[0].med[k])}</span>{/if}</td>
+              <td>{f(g.med[k])}{#if i}<span class={['d', { up: g.med[k] > groups[0].med[k], down: g.med[k] < groups[0].med[k] }]}>{delta(g.med[k], groups[0].med[k])}</span>{/if}</td>
             {/each}
           </tr>
         {/each}
@@ -107,7 +107,7 @@
         {#each rows as r (r.s.agent + r.s.id)}
           <tr>
             <td class="mono">{r.group}</td><td>{r.rep}</td>
-            <td class:pass={r.grade === 'pass'} class:fail={r.grade === 'fail'}>{r.grade}</td>
+            <td class={{ pass: r.grade === 'pass', fail: r.grade === 'fail' }}>{r.grade}</td>
             <td class="dim">{fmtDate(r.s.started)}</td><td>{r.n || ''}</td>
             {#each COLS as [k, , f]}<td>{f(r[k])}</td>{/each}
             <td class="small"><a href="#/s/{r.s.agent}/{encodeURIComponent(r.s.id)}">{r.s.title}</a></td>

@@ -46,7 +46,7 @@
           <td class="share">
             <div class="stack" title={data.models.filter((m) => val(g.byModel.get(m.key))).map((m) => `${shortModel(m.key)}: ${show(val(g.byModel.get(m.key)))}`).join('\n')}>
               {#each data.models as m (m.key)}
-                {@const v = val(g.byModel.get(m.key))}
+                {const v = $derived(val(g.byModel.get(m.key)))}
                 {#if v}<i style="width:{(100 * v) / max}%;background:{modelColor(m.key)}"></i>{/if}
               {/each}
             </div>
