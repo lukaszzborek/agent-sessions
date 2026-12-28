@@ -444,6 +444,8 @@ async fn parse_session(
     s.agent_type = indexed.agent_type;
     s.archived = indexed.archived;
     s.project = indexed.project;
+    s.tags = indexed.tags;
+    s.source = indexed.source;
     let mut events = parsed.events.clone();
     // Link subagent spawn events to children via child's spawn_tool_call_id.
     {
