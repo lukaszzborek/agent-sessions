@@ -14,7 +14,7 @@ Local web UI over coding-agent session logs (Claude Code, Codex, Pi, Antigravity
 ## Run
 
 Download the archive for your platform from [Releases](https://github.com/lukaszzborek/agent-sessions/releases/latest)
-(Linux x86_64 / arm64, macOS Apple Silicon / Intel, Windows x86_64), unpack it and run the binary. Nothing else needed, the UI is embedded.
+(Linux x86_64 / arm64, macOS Apple Silicon, Windows x86_64), unpack it and run the binary. Nothing else needed, the UI is embedded.
 
 ```bash
 tar xzf agent-sessions-*-x86_64-unknown-linux-gnu.tar.gz && cd agent-sessions-*/
